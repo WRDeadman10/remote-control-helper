@@ -6,6 +6,9 @@
 #include "SafetyManager.h"
 #include "InputInjector.h"
 #include "LoopbackServer.h"
+#include "ServiceHost.h"
+#include "WebRtcSender.h"
+#include "DataPaths.h"
 
 static std::atomic<bool> g_keepRunning(true);
 static RemoteControl::SafetyManager* g_safetyManagerPtr = nullptr;
@@ -65,9 +68,26 @@ static bool RegisterDeeplinkProtocol() {
     return false;
 }
 
+static bool HasArgument(int argc, char* argv[], const char* name) {
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
 int main(int argc, char* argv[]) {
-    // Single instance mutex: prevent duplicate background instances
-    HANDLE hMutex = CreateMutexW(NULL, TRUE, L"Local\\LanCameraRemoteControlHelper_SingleInstance");
+    // Single instance mutex per role and session. The console-session service worker (--worker) must not be blocked
+    // by the interactive helper that the browser launches in the same session, otherwise the service relaunches it
+    // forever and nothing ever streams after "Disconnect RDP (Keep Screen)".
+    std::wstring mutexName = HasArgument(argc, argv, "--worker")
+        ? L"Local\\LanCameraRemoteControlHelper_Worker"
+        : L"Local\\LanCameraRemoteControlHelper_SingleInstance";
+    if (RemoteControl::IsDataDirectoryOverridden()) {
+        mutexName += L"_Isolated";
+    }
+    HANDLE hMutex = CreateMutexW(NULL, TRUE, mutexName.c_str());
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         std::cout << "[MAIN] Helper is already running in background. Exiting duplicate instance." << std::endl;
         CloseHandle(hMutex);
@@ -81,11 +101,30 @@ int main(int argc, char* argv[]) {
     std::string token;
     std::string tokenFilePath;
     bool requireAuth = false; // Default to loopback-secured for local browser / deeplink usage
+    bool isWorker = false;
 
     // Parse command line arguments
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
-        if (arg == "--port" && i + 1 < argc) {
+        if (arg == "--service") {
+            CloseHandle(hMutex);
+            return RemoteControl::ServiceHost::RunService();
+        } else if (arg == "--install-service") {
+            CloseHandle(hMutex);
+            return RemoteControl::ServiceHost::InstallService() ? 0 : 1;
+        } else if (arg == "--uninstall-service") {
+            CloseHandle(hMutex);
+            return RemoteControl::ServiceHost::UninstallService() ? 0 : 1;
+        } else if (arg == "--rdp-to-console") {
+            std::string msg;
+            bool ok = RemoteControl::ServiceHost::DisconnectRdpToConsole(msg);
+            std::cout << "[MAIN] " << msg << std::endl;
+            CloseHandle(hMutex);
+            return ok ? 0 : 1;
+        } else if (arg == "--worker") {
+            isWorker = true;
+            requireAuth = false;
+        } else if (arg == "--port" && i + 1 < argc) {
             port = std::stoi(argv[++i]);
         } else if (arg == "--token" && i + 1 < argc) {
             token = argv[++i];
@@ -145,7 +184,9 @@ int main(int argc, char* argv[]) {
 
     RemoteControl::SafetyManager safetyManager;
     RemoteControl::InputInjector injector(safetyManager);
+    RemoteControl::WebRtcSender webrtcSender(injector, safetyManager);
     RemoteControl::LoopbackServer server(port, token, requireAuth, injector, safetyManager);
+    server.SetWebRtcSender(&webrtcSender);
 
     g_safetyManagerPtr = &safetyManager;
     g_serverPtr = &server;
@@ -164,10 +205,18 @@ int main(int argc, char* argv[]) {
         WSACleanup();
         return 1;
     }
+    std::cout << "[MAIN] Active Loopback Port: " << server.GetPort() << std::endl;
 
-    // Background loop monitoring emergency stop hotkeys
+    // Background loop monitoring emergency stop hotkeys and keeping the native screen sender in step with
+    // %ProgramData%\\LanCamera\\host-stream.json (autoStart is written by /screen/prepare before the RDP session moves).
+    int syncCountdown = 0;
     while (g_keepRunning.load()) {
         Sleep(50);
+
+        if (--syncCountdown <= 0) {
+            syncCountdown = 20;
+            webrtcSender.SyncWithPersistedConfig();
+        }
 
         // Check for physical emergency stop keys:
         // 1. VK_PAUSE key (Pause/Break key)
@@ -186,6 +235,7 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    webrtcSender.Stop();
     server.Stop();
     safetyManager.ReleaseAll();
     WSACleanup();

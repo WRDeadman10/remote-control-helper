@@ -4,6 +4,17 @@
 #include "InputValidator.h"
 #include "SafetyManager.h"
 #include "InputInjector.h"
+#include "HostStreamConfig.h"
+#include "JsonLite.h"
+#include <cstdlib>
+
+// assert() is compiled out in Release builds, so the host-stream tests use an always-on check.
+static void Check(bool condition, const char* description) {
+    if (!condition) {
+        std::cerr << "  FAILED: " << description << std::endl;
+        std::exit(1);
+    }
+}
 
 int main() {
     std::cout << "[TEST] Running native remote-control-helper unit tests..." << std::endl;
@@ -102,6 +113,39 @@ int main() {
         safety.ResetEmergencyStop();
     }
     std::cout << "  ✔ InputInjector Unicode text and relative move safety passed." << std::endl;
+
+    // Test: persisted native stream config (host-stream.json) parsing used by the autoStart sync
+    {
+        const std::string json =
+            "{\n  \"serverUrl\": \"http://127.0.0.1:7777\",\n  \"roomId\": \"room-1\",\n  \"pin\": \"654321\",\n"
+            "  \"iceUrls\": [\"stun:stun.l.google.com:19302\", \"turn:user:p%2Bw@10.0.0.5:3478?transport=udp\"],\n"
+            "  \"fps\": 24,\n  \"bitrateBps\": 2500000,\n  \"outputIndex\": 1,\n  \"autoStart\": true\n}\n";
+        RemoteControl::NativeStreamConfig cfg;
+        Check(RemoteControl::ParseHostStreamConfig(json, cfg), "valid config parses");
+        Check(cfg.serverUrl == "http://127.0.0.1:7777", "serverUrl parsed");
+        Check(cfg.roomId == "room-1" && cfg.pin == "654321", "room and pin parsed");
+        Check(cfg.iceUrls.size() == 2 && cfg.iceUrls[1] == "turn:user:p%2Bw@10.0.0.5:3478?transport=udp", "iceUrls parsed verbatim");
+        Check(cfg.fps == 24 && cfg.bitrateBps == 2500000 && cfg.outputIndex == 1, "numeric fields parsed");
+        Check(cfg.autoStart, "autoStart true parsed");
+
+        RemoteControl::NativeStreamConfig off;
+        Check(RemoteControl::ParseHostStreamConfig("{\"serverUrl\":\"http://a\",\"roomId\":\"r\",\"autoStart\": false}", off), "minimal config parses");
+        Check(!off.autoStart, "autoStart false parsed");
+        Check(off.fps == 30 && off.bitrateBps == 4000000, "defaults applied");
+
+        RemoteControl::NativeStreamConfig empty;
+        Check(!RemoteControl::ParseHostStreamConfig("{}", empty), "config without serverUrl/roomId is rejected");
+
+        RemoteControl::NativeStreamConfig changed = cfg;
+        Check(RemoteControl::HostStreamConfigsEquivalent(cfg, changed), "identical configs are equivalent");
+        changed.autoStart = false;
+        Check(RemoteControl::HostStreamConfigsEquivalent(cfg, changed), "autoStart alone does not force a restart");
+        changed.roomId = "room-2";
+        Check(!RemoteControl::HostStreamConfigsEquivalent(cfg, changed), "room change forces a restart");
+
+        Check(RemoteControl::JsonLite::EscapeString("a\"b\\c\n") == "a\\\"b\\\\c\\n", "JSON escaping");
+    }
+    std::cout << "  \xE2\x9C\x94 Host stream config parsing and sync comparison passed." << std::endl;
 
     std::cout << "[TEST] All native tests passed successfully!" << std::endl;
     return 0;

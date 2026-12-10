@@ -10,15 +10,19 @@
 
 namespace RemoteControl {
 
+class WebRtcSender;
+
 class LoopbackServer {
 public:
     LoopbackServer(int port, const std::string& authToken, bool requireAuth,
                    InputInjector& injector, SafetyManager& safetyManager);
     ~LoopbackServer();
 
+    void SetWebRtcSender(WebRtcSender* webrtcSender);
     bool Start();
     void Stop();
     bool IsRunning() const;
+    int GetPort() const;
 
 private:
     int m_port;
@@ -26,6 +30,7 @@ private:
     bool m_requireAuth;
     InputInjector& m_injector;
     SafetyManager& m_safetyManager;
+    WebRtcSender* m_webrtcSender = nullptr;
 
     SOCKET m_listenSocket;
     std::atomic<bool> m_isRunning;

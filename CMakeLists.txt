@@ -10,6 +10,44 @@ if(MSVC)
     add_definitions(-D_CRT_SECURE_NO_WARNINGS -DWIN32_LEAN_AND_MEAN -DNOMINMAX)
 endif()
 
+include(FetchContent)
+
+# MbedTLS for libdatachannel DTLS/SRTP/TLS without requiring external OpenSSL
+set(ENABLE_PROGRAMS OFF CACHE BOOL "" FORCE)
+set(ENABLE_TESTING OFF CACHE BOOL "" FORCE)
+set(USE_SHARED_MBEDTLS_LIBRARY OFF CACHE BOOL "" FORCE)
+set(USE_STATIC_MBEDTLS_LIBRARY ON CACHE BOOL "" FORCE)
+add_compile_definitions(MBEDTLS_SSL_DTLS_SRTP)
+FetchContent_Declare(
+    mbedtls
+    GIT_REPOSITORY https://github.com/Mbed-TLS/mbedtls.git
+    GIT_TAG v3.6.8
+    GIT_SHALLOW TRUE
+)
+FetchContent_MakeAvailable(mbedtls)
+
+set(MbedTLS_INCLUDE_DIR "${mbedtls_SOURCE_DIR}/include" CACHE PATH "" FORCE)
+set(MbedTLS_LIBRARY mbedtls CACHE STRING "" FORCE)
+set(MbedCrypto_LIBRARY mbedcrypto CACHE STRING "" FORCE)
+set(MbedX509_LIBRARY mbedx509 CACHE STRING "" FORCE)
+
+# libdatachannel for native WebRTC (Mode A P2P + DataChannel + WebSocket client)
+set(USE_MBEDTLS ON CACHE BOOL "" FORCE)
+set(USE_GNUTLS OFF CACHE BOOL "" FORCE)
+set(USE_NICE OFF CACHE BOOL "" FORCE)
+set(NO_WEBSOCKET OFF CACHE BOOL "" FORCE)
+set(NO_MEDIA OFF CACHE BOOL "" FORCE)
+set(NO_EXAMPLES ON CACHE BOOL "" FORCE)
+set(NO_TESTS ON CACHE BOOL "" FORCE)
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(
+    libdatachannel
+    GIT_REPOSITORY https://github.com/paullouisageneau/libdatachannel.git
+    GIT_TAG v0.25.0
+    GIT_SHALLOW TRUE
+)
+FetchContent_MakeAvailable(libdatachannel)
+
 include_directories(include)
 
 set(SOURCES
@@ -18,6 +56,10 @@ set(SOURCES
     src/KeycodeMapper.cpp
     src/SafetyManager.cpp
     src/LoopbackServer.cpp
+    src/ServiceHost.cpp
+    src/ScreenCapturer.cpp
+    src/H264Encoder.cpp
+    src/WebRtcSender.cpp
 )
 
 set(HEADERS
@@ -26,15 +68,44 @@ set(HEADERS
     include/KeycodeMapper.h
     include/SafetyManager.h
     include/LoopbackServer.h
+    include/ServiceHost.h
+    include/ScreenCapturer.h
+    include/H264Encoder.h
+    include/WebRtcSender.h
+    include/DataPaths.h
+    include/JsonLite.h
+    include/HostStreamConfig.h
 )
 
-add_executable(remote-control-helper ${SOURCES} ${HEADERS})
+add_executable(remote-control-helper WIN32 ${SOURCES} ${HEADERS})
+
+if(MSVC)
+    set_target_properties(remote-control-helper PROPERTIES
+        WIN32_EXECUTABLE TRUE
+        LINK_FLAGS "/ENTRY:mainCRTStartup"
+    )
+endif()
+
+target_link_directories(remote-control-helper PRIVATE
+    "${CMAKE_BINARY_DIR}/_deps/mbedtls-build/library/$<CONFIG>"
+)
 
 target_link_libraries(remote-control-helper PRIVATE
+    LibDataChannel::LibDataChannelStatic
+    mbedtls
+    mbedx509
+    mbedcrypto
     ws2_32
     user32
     advapi32
     crypt32
+    d3d11
+    dxgi
+    mfplat
+    mfuuid
+    mf
+    wtsapi32
+    userenv
 )
 
 # Test executable for unit testing input mapping and validation

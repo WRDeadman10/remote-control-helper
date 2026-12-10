@@ -20,7 +20,8 @@ AppPublisher=LAN Camera Streaming
 DefaultDirName={autopf}\LanCameraRemoteControl
 DisableDirPage=yes
 DisableProgramGroupPage=yes
-PrivilegesRequired=lowest
+PrivilegesRequired=admin
+PrivilegesRequiredOverridesAllowed=commandline
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
@@ -41,10 +42,40 @@ Root: HKCU; Subkey: "Software\Classes\lancam-control\shell\open\command"; ValueT
 
 [Files]
 Source: "{#BuildDir}\remote-control-helper.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "vdd\*"; DestDir: "{app}\vdd"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{autoprograms}\LAN Camera Remote Control Helper"; Filename: "{app}\remote-control-helper.exe"
 
 [Run]
+Filename: "{sys}\pnputil.exe"; Parameters: "/add-driver ""{app}\vdd\MttVDD.inf"" /install"; Flags: runhidden waituntilterminated; StatusMsg: "Installing Virtual Display Driver..."
 Filename: "{app}\remote-control-helper.exe"; Parameters: "--register"; Flags: runhidden waituntilterminated
-Filename: "{app}\remote-control-helper.exe"; Description: "Launch Remote Desktop Control Helper"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\remote-control-helper.exe"; Parameters: "--install-service"; Flags: runhidden waituntilterminated; StatusMsg: "Installing LAN Camera Remote Service..."
+
+[UninstallRun]
+Filename: "{app}\remote-control-helper.exe"; Parameters: "--uninstall-service"; Flags: runhidden waituntilterminated; RunOnceId: "UninstallLanCamRemoteService"
+
+[Code]
+function InitializeSetup(): Boolean;
+begin
+  if not IsAdmin then
+  begin
+    MsgBox('Administrator privileges (UAC) are required to install the Virtual Display Driver and LAN Camera Windows Service. Please grant the UAC prompt to continue.', mbError, MB_OK);
+    Result := False;
+  end
+  else
+  begin
+    Result := True;
+  end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+begin
+  Exec(ExpandConstant('{sys}\sc.exe'), 'stop LanCamRemoteService', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(300);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM remote-control-helper.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(400);
+  Result := '';
+end;

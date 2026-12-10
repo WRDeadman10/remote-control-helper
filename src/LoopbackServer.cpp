@@ -1,6 +1,11 @@
 #include "LoopbackServer.h"
+#include "WebRtcSender.h"
+#include "ServiceHost.h"
+#include "DataPaths.h"
 #include <ws2tcpip.h>
+#include <shlobj.h>
 #include <wincrypt.h>
+#include <fstream>
 #include <iostream>
 #include <vector>
 #include <sstream>
@@ -22,6 +27,36 @@ LoopbackServer::~LoopbackServer() {
     Stop();
 }
 
+void LoopbackServer::SetWebRtcSender(WebRtcSender* webrtcSender) {
+    m_webrtcSender = webrtcSender;
+}
+
+static void WriteHelperPortFile(int port) {
+    std::wstring dataDir = GetDataDirectory();
+    if (!dataDir.empty()) {
+        std::wstring filePath = dataDir + L"\\helper-port.json";
+        std::ofstream ofs(filePath, std::ios::trunc);
+        if (ofs.is_open()) {
+            ofs << "{\"port\":" << port << ",\"pid\":" << GetCurrentProcessId() << "}\n";
+            ofs.close();
+        }
+    }
+    if (IsDataDirectoryOverridden()) {
+        return;
+    }
+    wchar_t localAppData[MAX_PATH] = {0};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, localAppData))) {
+        std::wstring dir = std::wstring(localAppData) + L"\\LanCamera";
+        CreateDirectoryW(dir.c_str(), nullptr);
+        std::wstring filePath = dir + L"\\helper-port.json";
+        std::ofstream ofs(filePath, std::ios::trunc);
+        if (ofs.is_open()) {
+            ofs << "{\"port\":" << port << ",\"pid\":" << GetCurrentProcessId() << "}\n";
+            ofs.close();
+        }
+    }
+}
+
 bool LoopbackServer::Start() {
     if (m_isRunning.load()) {
         return true;
@@ -37,16 +72,50 @@ bool LoopbackServer::Start() {
     int opt = 1;
     setsockopt(m_listenSocket, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&opt), sizeof(opt));
 
-    sockaddr_in serverAddr = {};
-    serverAddr.sin_family = AF_INET;
-    serverAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK); // Strict 127.0.0.1
-    serverAddr.sin_port = htons(static_cast<u_short>(m_port));
+    int preferredPort = (m_port > 0 && m_port <= 65535) ? m_port : 8765;
+    bool bound = false;
 
-    if (bind(m_listenSocket, reinterpret_cast<sockaddr*>(&serverAddr), sizeof(serverAddr)) == SOCKET_ERROR) {
-        std::cerr << "[SERVER] Failed to bind to 127.0.0.1:" << m_port << " Error: " << WSAGetLastError() << std::endl;
+    for (int offset = 0; offset <= 20; ++offset) {
+        int candidate = preferredPort + offset;
+        if (candidate > 65535) break;
+
+        sockaddr_in serverAddr = {};
+        serverAddr.sin_family = AF_INET;
+        serverAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK); // Strict 127.0.0.1
+        serverAddr.sin_port = htons(static_cast<u_short>(candidate));
+
+        if (bind(m_listenSocket, reinterpret_cast<sockaddr*>(&serverAddr), sizeof(serverAddr)) != SOCKET_ERROR) {
+            bound = true;
+            break;
+        }
+        if (offset == 0) {
+            std::cout << "[SERVER] Preferred port " << candidate << " unavailable (Error: "
+                      << WSAGetLastError() << "), trying dynamic fallback..." << std::endl;
+        }
+    }
+
+    // Final fallback: let OS assign an ephemeral port (port 0)
+    if (!bound) {
+        sockaddr_in serverAddr = {};
+        serverAddr.sin_family = AF_INET;
+        serverAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        serverAddr.sin_port = 0;
+        if (bind(m_listenSocket, reinterpret_cast<sockaddr*>(&serverAddr), sizeof(serverAddr)) != SOCKET_ERROR) {
+            bound = true;
+        }
+    }
+
+    if (!bound) {
+        std::cerr << "[SERVER] Failed to bind to any loopback port. Error: " << WSAGetLastError() << std::endl;
         closesocket(m_listenSocket);
         m_listenSocket = INVALID_SOCKET;
         return false;
+    }
+
+    sockaddr_in boundAddr = {};
+    int boundLen = sizeof(boundAddr);
+    if (getsockname(m_listenSocket, reinterpret_cast<sockaddr*>(&boundAddr), &boundLen) == 0) {
+        m_port = ntohs(boundAddr.sin_port);
     }
 
     if (listen(m_listenSocket, SOMAXCONN) == SOCKET_ERROR) {
@@ -56,6 +125,7 @@ bool LoopbackServer::Start() {
         return false;
     }
 
+    WriteHelperPortFile(m_port);
     m_isRunning.store(true);
     std::cout << "[SERVER] Listening on loopback 127.0.0.1:" << m_port << std::endl;
 
@@ -83,6 +153,10 @@ void LoopbackServer::Stop() {
 
 bool LoopbackServer::IsRunning() const {
     return m_isRunning.load();
+}
+
+int LoopbackServer::GetPort() const {
+    return m_port;
 }
 
 void LoopbackServer::ServerLoop() {
@@ -136,12 +210,28 @@ void LoopbackServer::HandleClient(SOCKET clientSocket) {
                     headerEnd = buffer.find("\n\n");
                 }
                 if (headerEnd != std::string::npos) {
+                    size_t sepLen = (buffer[headerEnd] == '\r') ? 4 : 2;
+                    size_t contentLength = 0;
+                    size_t clPos = buffer.find("Content-Length:");
+                    if (clPos == std::string::npos) {
+                        clPos = buffer.find("content-length:");
+                    }
+                    if (clPos != std::string::npos && clPos < headerEnd) {
+                        try {
+                            contentLength = static_cast<size_t>(std::stoul(buffer.substr(clPos + 15)));
+                        } catch (...) {
+                            contentLength = 0;
+                        }
+                    }
+                    if (buffer.size() < headerEnd + sepLen + contentLength) {
+                        continue; // Wait for full HTTP body
+                    }
                     bool keepOpen = HandleHttpRequest(clientSocket, buffer, isWebSocket);
                     if (!keepOpen) {
                         break;
                     }
                     if (isWebSocket) {
-                        buffer.erase(0, headerEnd + ((buffer[headerEnd] == '\r') ? 4 : 2));
+                        buffer.erase(0, headerEnd + sepLen);
                         continue;
                     }
                 }
@@ -220,8 +310,122 @@ bool LoopbackServer::HandleHttpRequest(SOCKET clientSocket, const std::string& r
     // 3. Health / Status check (GET /health or GET /status or GET /ping)
     if (request.rfind("GET /health", 0) == 0 || request.rfind("GET /status", 0) == 0 ||
         request.rfind("GET /ping", 0) == 0 || request.rfind("GET / ", 0) == 0) {
+        std::string nativeJson = m_webrtcSender ? m_webrtcSender->GetStatusJson() : "null";
         std::string body = "{\"status\":\"ok\",\"running\":true,\"heldKeys\":" +
-                           std::to_string(m_safetyManager.GetHeldKeyCount()) + "}\n";
+                           std::to_string(m_safetyManager.GetHeldKeyCount()) +
+                           ",\"nativeStream\":" + nativeJson + "}\n";
+        std::string response =
+            "HTTP/1.1 200 OK\r\n"
+            "Access-Control-Allow-Origin: " + allowedOrigin + "\r\n"
+            "Access-Control-Allow-Private-Network: true\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: " + std::to_string(body.length()) + "\r\n"
+            "Connection: close\r\n\r\n" + body;
+        send(clientSocket, response.c_str(), static_cast<int>(response.length()), 0);
+        return false;
+    }
+
+    // 3b. Native Screen Stream Status (GET /screen/status)
+    if (request.rfind("GET /screen/status", 0) == 0) {
+        std::string body = m_webrtcSender ? m_webrtcSender->GetStatusJson() : "{\"running\":false}";
+        std::string response =
+            "HTTP/1.1 200 OK\r\n"
+            "Access-Control-Allow-Origin: " + allowedOrigin + "\r\n"
+            "Access-Control-Allow-Private-Network: true\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: " + std::to_string(body.length()) + "\r\n"
+            "Connection: close\r\n\r\n" + body;
+        send(clientSocket, response.c_str(), static_cast<int>(response.length()), 0);
+        return false;
+    }
+
+    // 3c. Start or Prepare Native Screen Stream (POST /screen/start or POST /screen/prepare)
+    if (request.rfind("POST /screen/start", 0) == 0 || request.rfind("POST /screen/prepare", 0) == 0) {
+        bool isPrepareOnly = request.rfind("POST /screen/prepare", 0) == 0;
+        size_t bodyPos = request.find("\r\n\r\n");
+        std::string reqBody = (bodyPos != std::string::npos) ? request.substr(bodyPos + 4) : "";
+        bool ok = false;
+        if (m_webrtcSender) {
+            NativeStreamConfig cfg = m_webrtcSender->GetConfig();
+            std::string url = ExtractStringField(reqBody, "serverUrl");
+            std::string room = ExtractStringField(reqBody, "roomId");
+            std::string pin = ExtractStringField(reqBody, "pin");
+            if (!url.empty()) cfg.serverUrl = url;
+            if (!room.empty()) cfg.roomId = room;
+            if (!pin.empty()) cfg.pin = pin;
+            std::vector<std::string> iceUrls;
+            size_t iceArrPos = reqBody.find("\"iceUrls\"");
+            if (iceArrPos != std::string::npos) {
+                size_t aStart = reqBody.find('[', iceArrPos);
+                size_t aEnd = (aStart != std::string::npos) ? reqBody.find(']', aStart) : std::string::npos;
+                if (aStart != std::string::npos && aEnd != std::string::npos) {
+                    std::string sub = reqBody.substr(aStart + 1, aEnd - aStart - 1);
+                    size_t cur = 0;
+                    while (cur < sub.size()) {
+                        size_t q1 = sub.find('"', cur);
+                        if (q1 == std::string::npos) break;
+                        size_t q2 = sub.find('"', q1 + 1);
+                        if (q2 == std::string::npos) break;
+                        iceUrls.push_back(sub.substr(q1 + 1, q2 - q1 - 1));
+                        cur = q2 + 1;
+                    }
+                }
+            }
+            if (!iceUrls.empty()) {
+                cfg.iceUrls = iceUrls;
+            }
+            int fps = ExtractIntField(reqBody, "fps", static_cast<int>(cfg.fps));
+            int bitrate = ExtractIntField(reqBody, "bitrateBps", static_cast<int>(cfg.bitrateBps));
+            int outIdx = ExtractIntField(reqBody, "outputIndex", static_cast<int>(cfg.outputIndex));
+            if (fps > 0) cfg.fps = static_cast<uint32_t>(fps);
+            if (bitrate > 0) cfg.bitrateBps = static_cast<uint32_t>(bitrate);
+            if (outIdx >= 0) cfg.outputIndex = static_cast<uint32_t>(outIdx);
+            cfg.autoStart = ExtractBoolField(reqBody, "autoStart", true);
+            ok = WebRtcSender::SavePersistedConfig(cfg);
+            if (!isPrepareOnly) {
+                // Another helper instance (the console-session service worker) may already own the stream;
+                // it picks the saved config up on its next sync, so that still counts as started.
+                ok = m_webrtcSender->Start(cfg) || m_webrtcSender->IsOwnedByOtherInstance();
+            }
+        }
+        std::string body = std::string("{\"success\":") + (ok ? "true" : "false") + "}\n";
+        std::string response =
+            "HTTP/1.1 200 OK\r\n"
+            "Access-Control-Allow-Origin: " + allowedOrigin + "\r\n"
+            "Access-Control-Allow-Private-Network: true\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: " + std::to_string(body.length()) + "\r\n"
+            "Connection: close\r\n\r\n" + body;
+        send(clientSocket, response.c_str(), static_cast<int>(response.length()), 0);
+        return false;
+    }
+
+    // 3d. Stop Native Screen Stream (POST /screen/stop)
+    if (request.rfind("POST /screen/stop", 0) == 0) {
+        if (m_webrtcSender) {
+            NativeStreamConfig cfg = m_webrtcSender->GetConfig();
+            cfg.autoStart = false;
+            WebRtcSender::SavePersistedConfig(cfg);
+            m_webrtcSender->Stop();
+        }
+        std::string body = "{\"success\":true}\n";
+        std::string response =
+            "HTTP/1.1 200 OK\r\n"
+            "Access-Control-Allow-Origin: " + allowedOrigin + "\r\n"
+            "Access-Control-Allow-Private-Network: true\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: " + std::to_string(body.length()) + "\r\n"
+            "Connection: close\r\n\r\n" + body;
+        send(clientSocket, response.c_str(), static_cast<int>(response.length()), 0);
+        return false;
+    }
+
+    // 3e. Disconnect RDP Session to Console (POST /rdp/disconnect-to-console)
+    if (request.rfind("POST /rdp/disconnect-to-console", 0) == 0) {
+        std::string transferMessage;
+        bool transferred = ServiceHost::RequestRdpTransfer(transferMessage);
+        std::string body = std::string("{\"success\":") + (transferred ? "true" : "false") +
+                           ",\"message\":\"" + WebRtcSender::EscapeJson(transferMessage) + "\"}\n";
         std::string response =
             "HTTP/1.1 200 OK\r\n"
             "Access-Control-Allow-Origin: " + allowedOrigin + "\r\n"
@@ -297,7 +501,7 @@ bool LoopbackServer::HandleHttpRequest(SOCKET clientSocket, const std::string& r
         }
 
         if (!body.empty()) {
-            ProcessMessage(clientSocket, body, isAuthenticated);
+            ProcessMessage(INVALID_SOCKET, body, isAuthenticated);
         }
         std::string respBody = "{\"status\":\"ok\"}\n";
         std::string response =
