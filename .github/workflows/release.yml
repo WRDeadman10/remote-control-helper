@@ -1,0 +1,77 @@
+name: Build and sign (SignPath Foundation)
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-sign:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure and build remote-control-helper.exe
+        shell: cmd
+        run: |
+          cmake -B build -G "Visual Studio 17 2022" -A x64
+          cmake --build build --config Release
+          build\Release\helper-tests.exe
+
+      - name: Upload unsigned exe
+        id: upload-exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: helper-exe-unsigned
+          path: build/Release/remote-control-helper.exe
+
+      - name: Sign exe with SignPath
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: remote-control-helper
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: helper-exe
+          github-artifact-id: ${{ steps.upload-exe.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-exe
+
+      - name: Build installer around the signed exe
+        shell: pwsh
+        run: |
+          Copy-Item signed-exe\remote-control-helper.exe build\Release\remote-control-helper.exe -Force
+          choco install innosetup -y --no-progress
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          $version = ($env:GITHUB_REF_NAME -replace '^v','')
+          if (-not $version) { $version = '1.0.0' }
+          & $iscc /Qp /DAppVersion=$version /DBuildDir="$PWD\build\Release" /DOutDir="$PWD\build\installer" installer\control-helper.iss
+          if ($LASTEXITCODE -ne 0) { throw 'ISCC failed' }
+
+      - name: Upload unsigned installer
+        id: upload-installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: helper-installer-unsigned
+          path: build/installer/control-helper-setup.exe
+
+      - name: Sign installer with SignPath
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: remote-control-helper
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: helper-installer
+          github-artifact-id: ${{ steps.upload-installer.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-installer
+
+      - name: Publish signed installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: control-helper-setup-signed
+          path: signed-installer/control-helper-setup.exe
