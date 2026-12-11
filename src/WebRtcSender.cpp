@@ -2,6 +2,7 @@
 #include "KeycodeMapper.h"
 #include "DataPaths.h"
 #include "JsonLite.h"
+#include "HttpGuard.h"
 #include <windows.h>
 #include <shlobj.h>
 #include <iostream>
@@ -71,7 +72,11 @@ bool WebRtcSender::ConfigsEquivalent(const NativeStreamConfig& a, const NativeSt
 }
 
 bool WebRtcSender::SavePersistedConfig(const NativeStreamConfig& config) {
-    std::ofstream ofs(GetHostConfigPath(), std::ios::trunc);
+    // Write a temp file and rename it over the real one: the other helper instance reads this file once a second, and a
+    // half-written file used to be read as "autoStart missing" which stops the stream.
+    const std::wstring finalPath = GetHostConfigPath();
+    const std::wstring tempPath = finalPath + L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
+    std::ofstream ofs(tempPath, std::ios::trunc);
     if (!ofs.is_open()) {
         return false;
     }
@@ -90,6 +95,15 @@ bool WebRtcSender::SavePersistedConfig(const NativeStreamConfig& config) {
         << "  \"outputIndex\": " << config.outputIndex << ",\n"
         << "  \"autoStart\": " << (config.autoStart ? "true" : "false") << "\n"
         << "}\n";
+    ofs.close();
+    if (ofs.fail()) {
+        DeleteFileW(tempPath.c_str());
+        return false;
+    }
+    if (!MoveFileExW(tempPath.c_str(), finalPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tempPath.c_str());
+        return false;
+    }
     return true;
 }
 
@@ -287,6 +301,13 @@ std::string WebRtcSender::GetStatusJson() const {
 
 void WebRtcSender::ConnectWebSocket() {
     NativeStreamConfig cfg = GetConfig();
+    // rtc::WebSocket::open throws for a non-ws/wss address, which on a worker thread ends the whole process. A bad
+    // address saved in host-stream.json must be reported, not crash the helper on every start.
+    if (!HttpGuard::IsValidServerUrl(cfg.serverUrl)) {
+        SetLastError("Invalid server address: " + cfg.serverUrl);
+        std::cerr << "[WEBRTC] Invalid server address in the stream configuration." << std::endl;
+        return;
+    }
     std::string wsUrl = cfg.serverUrl;
     if (wsUrl.rfind("http://", 0) == 0) {
         wsUrl = "ws://" + wsUrl.substr(7);
@@ -325,7 +346,12 @@ void WebRtcSender::ConnectWebSocket() {
         std::lock_guard<std::mutex> lock(m_wsMutex);
         m_ws = ws;
     }
-    ws->open(wsUrl);
+    try {
+        ws->open(wsUrl);
+    } catch (const std::exception& ex) {
+        SetLastError(std::string("WebSocket open failed: ") + ex.what());
+        std::cerr << "[WEBRTC] WebSocket open failed: " << ex.what() << std::endl;
+    }
 }
 
 void WebRtcSender::HandleSocketIoMessage(const std::string& raw) {

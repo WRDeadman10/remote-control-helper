@@ -6,6 +6,7 @@
 #include "InputInjector.h"
 #include "HostStreamConfig.h"
 #include "JsonLite.h"
+#include "HttpGuard.h"
 #include <cstdlib>
 
 // assert() is compiled out in Release builds, so the host-stream tests use an always-on check.
@@ -146,6 +147,69 @@ int main() {
         Check(RemoteControl::JsonLite::EscapeString("a\"b\\c\n") == "a\\\"b\\\\c\\n", "JSON escaping");
     }
     std::cout << "  \xE2\x9C\x94 Host stream config parsing and sync comparison passed." << std::endl;
+
+    // Test: strict JSON field extraction (a key is only a key, values are read where they are, strings are unescaped)
+    {
+        using RemoteControl::JsonLite::ExtractBool;
+        using RemoteControl::JsonLite::ExtractFloat;
+        using RemoteControl::JsonLite::ExtractInt;
+        using RemoteControl::JsonLite::ExtractString;
+        using RemoteControl::JsonLite::ExtractStringArray;
+
+        Check(ExtractBool("{\"autoStart\":false,\"roomId\":\"construe\"}", "autoStart", true) == false, "bool false is not confused by later text containing 'true'");
+        Check(ExtractBool("{\"roomId\":\"true\",\"autoStart\":false}", "autoStart", true) == false, "bool is read from its own key");
+        Check(ExtractBool("{\"autoStart\": truex}", "autoStart", false) == false, "a non-literal falls back to the default");
+        Check(ExtractString("{\"text\":\"say \\\"hi\\\" \\\\ \\u00e9\"}", "text") == "say \"hi\" \\ \xC3\xA9", "string escapes and \\u00e9 are decoded");
+        Check(ExtractString("{\"a\":\"x\",\"type\":\"key_tap\"}", "type") == "key_tap", "second key found");
+        Check(ExtractString("{\"note\":\"\\\"type\\\":\\\"evil\\\"\",\"type\":\"ok\"}", "type") == "ok", "a key inside a string value is not a key");
+        Check(ExtractString("{\"count\":5,\"code\":\"KeyA\"}", "count") == "", "a number is not read as a string");
+        Check(ExtractFloat("{\"x\": -0.25}", "x", 9.0f) == -0.25f, "float parsed");
+        Check(ExtractFloat("{\"x\":\"0.5\",\"y\":0.75}", "x", 9.0f) == 9.0f, "a quoted number does not borrow the next number");
+        Check(ExtractInt("{\"w\":1e30}", "w", 7) == 2147483647, "huge numbers clamp instead of overflowing");
+        Check(ExtractInt("{\"w\":-1e30}", "w", 7) == -2147483647 - 1, "huge negative numbers clamp");
+        std::vector<std::string> ice = ExtractStringArray("{\"iceUrls\":[\"stun:[2001:db8::1]:3478\", \"turn:a:b@c\"],\"x\":1}", "iceUrls");
+        Check(ice.size() == 2 && ice[0] == "stun:[2001:db8::1]:3478" && ice[1] == "turn:a:b@c", "']' inside a string does not end the array");
+    }
+    std::cout << "  \xE2\x9C\x94 Strict JSON extraction passed." << std::endl;
+
+    // Test: which web pages may talk to the loopback server
+    {
+        using namespace RemoteControl::HttpGuard;
+
+        HttpRequest req;
+        Check(ParseHttpRequest("POST /screen/start?x=1 HTTP/1.1\r\nHOST: 127.0.0.1:8765\r\nOrigin: https://Example.COM:443\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}", req), "request parses");
+        Check(req.method == "POST" && req.path == "/screen/start" && req.query == "x=1", "method, path, query");
+        Check(req.Header("host") == "127.0.0.1:8765" && req.Header("origin") == "https://Example.COM:443", "header names are case-insensitive");
+        Check(req.body == "{}", "body kept");
+        Check(!ParseHttpRequest("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", req), "duplicate Host is refused");
+        Check(!ParseHttpRequest("GET /", req), "incomplete head is refused");
+        Check(!ParseHttpRequest("BAD\r\n\r\n", req), "malformed request line is refused");
+
+        Check(NormalizeOrigin("HTTPS://Lan-Camera.DuckDNS.org:443/") == "https://lan-camera.duckdns.org", "default port and case are normalised");
+        Check(NormalizeOrigin("http://localhost:7777") == "http://localhost:7777", "non-default port kept");
+        Check(NormalizeOrigin("http://[::1]:3000") == "http://[::1]:3000", "IPv6 origin");
+        Check(NormalizeOrigin("null").empty(), "'null' origin is not an origin");
+        Check(NormalizeOrigin("https://evil.com\r\nX: y").empty(), "control characters are rejected");
+        Check(NormalizeOrigin("https://user@evil.com").empty(), "userinfo is rejected");
+        Check(NormalizeOrigin("ftp://x.com").empty(), "other schemes are rejected");
+        Check(NormalizeOrigin("http://x.com:99999").empty(), "bad port is rejected");
+
+        Check(IsLoopbackOrigin("http://localhost:7777") && IsLoopbackOrigin("http://127.0.0.1:1") && IsLoopbackOrigin("http://[::1]"), "loopback origins");
+        Check(!IsLoopbackOrigin("http://localhost.evil.com") && !IsLoopbackOrigin("https://127.0.0.1.evil.com"), "look-alike hosts are not loopback");
+
+        Check(IsAllowedHostHeader("127.0.0.1:8765", 8765) && IsAllowedHostHeader("localhost:8765", 8765) && IsAllowedHostHeader("[::1]:8765", 8765), "loopback Host accepted");
+        Check(IsAllowedHostHeader("127.0.0.1", 8765), "Host without port accepted");
+        Check(!IsAllowedHostHeader("evil.com:8765", 8765), "DNS rebinding Host refused");
+        Check(!IsAllowedHostHeader("127.0.0.1:9999", 8765), "wrong port refused");
+        Check(!IsAllowedHostHeader("", 8765), "missing Host refused");
+
+        Check(CanonicalServerOrigin("http://localhost:7777/path") == CanonicalServerOrigin("http://127.0.0.1:7777"), "localhost and 127.0.0.1 are the same server");
+        Check(CanonicalServerOrigin("wss://Lan.Example.org/socket.io") == "https://lan.example.org", "ws(s) maps to http(s)");
+        Check(CanonicalServerOrigin("https://a.example.org") != CanonicalServerOrigin("https://b.example.org"), "different servers differ");
+        Check(IsValidServerUrl("https://lan-camera.duckdns.org") && IsValidServerUrl("http://127.0.0.1:7777"), "good server URLs");
+        Check(!IsValidServerUrl("ftp://x") && !IsValidServerUrl("javascript:alert(1)") && !IsValidServerUrl("") && !IsValidServerUrl("http://"), "bad server URLs are refused (they would crash the WebSocket client)");
+    }
+    std::cout << "  \xE2\x9C\x94 HTTP guard (Host, Origin, server URL) passed." << std::endl;
 
     std::cout << "[TEST] All native tests passed successfully!" << std::endl;
     return 0;

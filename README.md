@@ -11,6 +11,22 @@ Native C++ Windows helper application providing low-latency loopback remote desk
 - Held-input registry (`SafetyManager`) with automatic safety release on client disconnect.
 - Hardware emergency stop (`Pause/Break` or `Ctrl+Alt+Shift+Esc`).
 
+## Which web pages may use it
+
+The helper only listens on `127.0.0.1`, but any website open in the user's browser can still send requests there. It therefore
+answers only pages it trusts:
+
+- the `Host` header must be `127.0.0.1`, `localhost` or `[::1]` with the real port (blocks DNS rebinding);
+- a request carrying an `Origin` is served when that origin is a loopback page, is in the allow-list, or the user approves it in a
+  dialog on this PC (`POST /authorize`; at most 3 dialogs per 10 minutes, a refusal is remembered for 10 minutes);
+- `GET /health` is open so a page can discover the helper, but stream details (server address, room) are only shown to allowed pages;
+- POST bodies must be `application/json`; `/screen/start` and `/screen/prepare` accept a `serverUrl` only if it is a valid http(s)/ws(s)
+  address **and** the same server as the calling page.
+
+Allow-list sources: `%LOCALAPPDATA%\LanCamera\allowed-origins.txt` (written when the user clicks Yes), `%ProgramData%\LanCamera\allowed-origins.txt`
+(managed installs), `--allow-origin <origin>` (repeatable) and `LANCAM_ALLOWED_ORIGINS=a;b`. One origin per line, e.g. `https://lan-camera.duckdns.org`.
+Limits: 16 KB headers, 64 KB bodies, 1 MB WebSocket messages, 64 connections, 15 s to send a request.
+
 ## Building
 
 Requires CMake 3.15+ and Visual Studio 2019/2022 (MSVC).

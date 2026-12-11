@@ -74,6 +74,7 @@ set(HEADERS
     include/WebRtcSender.h
     include/DataPaths.h
     include/JsonLite.h
+    include/HttpGuard.h
     include/HostStreamConfig.h
 )
 

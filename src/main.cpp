@@ -3,6 +3,7 @@
 #include <string>
 #include <fstream>
 #include <random>
+#include <vector>
 #include "SafetyManager.h"
 #include "InputInjector.h"
 #include "LoopbackServer.h"
@@ -102,6 +103,7 @@ int main(int argc, char* argv[]) {
     std::string tokenFilePath;
     bool requireAuth = false; // Default to loopback-secured for local browser / deeplink usage
     bool isWorker = false;
+    std::vector<std::string> preAllowedOrigins;
 
     // Parse command line arguments
     for (int i = 1; i < argc; ++i) {
@@ -136,6 +138,8 @@ int main(int argc, char* argv[]) {
             requireAuth = true;
         } else if (arg == "--no-auth") {
             requireAuth = false;
+        } else if (arg == "--allow-origin" && i + 1 < argc) {
+            preAllowedOrigins.push_back(argv[++i]);
         } else if (arg == "--register") {
             RegisterDeeplinkProtocol();
             std::cout << "[MAIN] Registered lancam-control:// protocol handler successfully." << std::endl;
@@ -152,6 +156,8 @@ int main(int argc, char* argv[]) {
             std::cout << "  --token <token>      Authentication token for IPC clients" << std::endl;
             std::cout << "  --token-file <path>  Write authentication token to file" << std::endl;
             std::cout << "  --no-auth            Allow unauthenticated local connections" << std::endl;
+            std::cout << "  --allow-origin <o>   Pre-approve a web origin (e.g. https://lan-camera.example.org)." << std::endl;
+            std::cout << "                       Other sites must be approved in a dialog on this PC." << std::endl;
             std::cout << "  --register           Register lancam-control:// protocol handler and exit" << std::endl;
             CloseHandle(hMutex);
             return 0;
@@ -187,6 +193,9 @@ int main(int argc, char* argv[]) {
     RemoteControl::WebRtcSender webrtcSender(injector, safetyManager);
     RemoteControl::LoopbackServer server(port, token, requireAuth, injector, safetyManager);
     server.SetWebRtcSender(&webrtcSender);
+    for (const std::string& origin : preAllowedOrigins) {
+        server.AllowOrigin(origin);
+    }
 
     g_safetyManagerPtr = &safetyManager;
     g_serverPtr = &server;
