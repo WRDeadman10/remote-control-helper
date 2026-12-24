@@ -1,6 +1,7 @@
 #include "LoopbackServer.h"
 #include "WebRtcSender.h"
 #include "ServiceHost.h"
+#include "ClipboardSync.h"
 #include "DataPaths.h"
 #include "JsonLite.h"
 #include <ws2tcpip.h>
@@ -22,6 +23,8 @@ constexpr size_t MaxBodyBytes = 64 * 1024;
 constexpr size_t MaxWebSocketPayloadBytes = 1024 * 1024;
 constexpr int MaxActiveClients = 64;
 constexpr DWORD HttpReceiveTimeoutMs = 15000;
+// A WebSocket peer that stops reading must not block the clipboard watcher thread forever.
+constexpr DWORD WebSocketSendTimeoutMs = 5000;
 constexpr size_t MaxConsentPromptsPerWindow = 3;
 constexpr ULONGLONG ConsentWindowMs = 10ULL * 60ULL * 1000ULL;
 constexpr ULONGLONG ConsentDenyMemoryMs = 10ULL * 60ULL * 1000ULL;
@@ -76,6 +79,90 @@ bool LooksLikeHttp(const std::string& buffer) {
 
 } // namespace
 
+// One accepted connection. Replies on a WebSocket are written by the connection's own thread, while the clipboard watcher
+// pushes frames from another thread, so every write is serialised here and a frame is always written completely. After
+// Close() nothing is written any more, so a late write can never reach a socket handle that Windows already gave to a
+// newer connection.
+class LoopbackServer::ClientConnection {
+public:
+    explicit ClientConnection(SOCKET socket)
+        : m_socket(socket) {
+    }
+    ClientConnection(const ClientConnection&) = delete;
+    ClientConnection& operator=(const ClientConnection&) = delete;
+
+    // Clipboard subscriber id of this connection (0 = none). Only the connection's own thread touches it.
+    uint64_t clipboardId = 0;
+
+    // Raw TCP clients get the text as is; browsers need it wrapped in a WebSocket text frame.
+    bool SendText(bool viaWebSocket, const std::string& text) {
+        if (viaWebSocket) {
+            std::string payload = text;
+            while (!payload.empty() && (payload.back() == '\n' || payload.back() == '\r')) {
+                payload.pop_back();
+            }
+            return SendWebSocketFrame(0x1, payload);
+        }
+        std::lock_guard<std::mutex> lock(m_writeMutex);
+        return SendLocked(text.data(), text.size());
+    }
+
+    bool SendWebSocketFrame(uint8_t opcode, const std::string& payload) {
+        std::string frame;
+        frame.reserve(payload.size() + 10);
+        frame.push_back(static_cast<char>(0x80 | (opcode & 0x0F)));
+        if (payload.size() < 126) {
+            frame.push_back(static_cast<char>(payload.size()));
+        } else if (payload.size() <= 0xFFFF) {
+            frame.push_back(126);
+            frame.push_back(static_cast<char>((payload.size() >> 8) & 0xFF));
+            frame.push_back(static_cast<char>(payload.size() & 0xFF));
+        } else {
+            frame.push_back(127);
+            for (int shift = 56; shift >= 0; shift -= 8) {
+                frame.push_back(static_cast<char>((static_cast<uint64_t>(payload.size()) >> shift) & 0xFF));
+            }
+        }
+        frame += payload;
+        std::lock_guard<std::mutex> lock(m_writeMutex);
+        return SendLocked(frame.data(), frame.size());
+    }
+
+    // Closes the socket exactly once; the connection's own thread calls it when it is done with the connection.
+    void Close() {
+        std::lock_guard<std::mutex> lock(m_writeMutex);
+        if (!m_closed) {
+            m_closed = true;
+            closesocket(m_socket);
+        }
+    }
+
+private:
+    bool SendLocked(const char* data, size_t length) {
+        if (m_closed || m_broken) {
+            return false;
+        }
+        size_t sent = 0;
+        while (sent < length) {
+            const int chunk = static_cast<int>(std::min<size_t>(length - sent, 1u << 20));
+            const int written = send(m_socket, data + sent, chunk, 0);
+            if (written <= 0) {
+                // A half written frame cannot be repaired: stop writing and wake the reader so it closes the connection.
+                m_broken = true;
+                shutdown(m_socket, SD_BOTH);
+                return false;
+            }
+            sent += static_cast<size_t>(written);
+        }
+        return true;
+    }
+
+    SOCKET m_socket;
+    std::mutex m_writeMutex;
+    bool m_closed = false;
+    bool m_broken = false;
+};
+
 LoopbackServer::LoopbackServer(int port, const std::string& authToken, bool requireAuth,
                                InputInjector& injector, SafetyManager& safetyManager)
     : m_port(port),
@@ -93,6 +180,10 @@ LoopbackServer::~LoopbackServer() {
 
 void LoopbackServer::SetWebRtcSender(WebRtcSender* webrtcSender) {
     m_webrtcSender = webrtcSender;
+}
+
+void LoopbackServer::SetClipboardService(ClipboardService* clipboardService) {
+    m_clipboardService = clipboardService;
 }
 
 static void WriteHelperPortFile(int port) {
@@ -398,6 +489,7 @@ void LoopbackServer::ServerLoop() {
 }
 
 void LoopbackServer::HandleClient(SOCKET clientSocket) {
+    const std::shared_ptr<ClientConnection> connection = std::make_shared<ClientConnection>(clientSocket);
     bool isAuthenticated = !m_requireAuth;
     bool isWebSocket = false;
     bool persistentChannel = false; // WebSocket or line-JSON: input arrives over the connection's lifetime
@@ -434,7 +526,7 @@ void LoopbackServer::HandleClient(SOCKET clientSocket) {
             }
 
             if (isWebSocket) {
-                if (!HandleWebSocketFrames(clientSocket, buffer, isAuthenticated, touchedInput)) {
+                if (!HandleWebSocketFrames(connection, buffer, isAuthenticated, touchedInput)) {
                     break;
                 }
                 continue;
@@ -495,8 +587,10 @@ void LoopbackServer::HandleClient(SOCKET clientSocket) {
                 if (isWebSocket) {
                     persistentChannel = true;
                     liftTimeout();
+                    DWORD sendTimeout = WebSocketSendTimeoutMs;
+                    setsockopt(clientSocket, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&sendTimeout), sizeof(sendTimeout));
                     buffer.erase(0, requestSize);
-                    if (!buffer.empty() && !HandleWebSocketFrames(clientSocket, buffer, isAuthenticated, touchedInput)) {
+                    if (!buffer.empty() && !HandleWebSocketFrames(connection, buffer, isAuthenticated, touchedInput)) {
                         break;
                     }
                     continue;
@@ -517,7 +611,7 @@ void LoopbackServer::HandleClient(SOCKET clientSocket) {
                 }
 
                 if (!line.empty()) {
-                    if (ProcessMessage(clientSocket, line, isAuthenticated, false)) {
+                    if (ProcessMessage(connection, line, isAuthenticated, false)) {
                         touchedInput = true;
                     }
                 }
@@ -532,13 +626,19 @@ void LoopbackServer::HandleClient(SOCKET clientSocket) {
         std::cerr << "[SERVER] Client handler error (unknown)." << std::endl;
     }
 
+    // Stop clipboard pushes to this connection before its socket goes away, and drop an unfinished incoming transfer.
+    if (connection->clipboardId != 0 && m_clipboardService != nullptr) {
+        m_clipboardService->Remove(connection->clipboardId);
+        connection->clipboardId = 0;
+    }
+
     // Safety release: a connection that was driving input must not leave keys or buttons held when it goes away.
     // Short-lived HTTP exchanges (health polls, preflights, one-shot /input posts) must NOT do this: closing them would
     // cancel keys and drags that another, still-open input connection is holding.
     if (touchedInput && persistentChannel) {
         m_safetyManager.ReleaseAll();
     }
-    closesocket(clientSocket);
+    connection->Close();
     m_activeClients.fetch_sub(1);
 }
 
@@ -770,7 +870,12 @@ bool LoopbackServer::HandleHttpRequest(SOCKET clientSocket, const std::string& r
         }
 
         if (!request.body.empty()) {
-            ProcessMessage(INVALID_SOCKET, request.body, isAuthenticated, false);
+            // A one-shot POST has no channel for pushed frames: clipboard sync is refused here and never subscribes.
+            if (IsClipboardControlType(JsonLite::ExtractString(request.body, "type"))) {
+                respond(400, "Bad Request", "{\"status\":\"error\",\"error\":\"clipboard_requires_websocket\"}\n");
+                return false;
+            }
+            ProcessMessage(nullptr, request.body, isAuthenticated, false);
         }
         respond(200, "OK", "{\"status\":\"ok\"}\n");
         return false;
@@ -816,43 +921,8 @@ bool LoopbackServer::HandleWebSocketHandshake(SOCKET clientSocket, const HttpGua
     return true;
 }
 
-void LoopbackServer::SendWebSocketFrame(SOCKET clientSocket, uint8_t opcode, const std::string& payload) {
-    std::string frame;
-    frame.push_back(static_cast<char>(0x80 | (opcode & 0x0F)));
-    if (payload.size() < 126) {
-        frame.push_back(static_cast<char>(payload.size()));
-    } else if (payload.size() <= 0xFFFF) {
-        frame.push_back(126);
-        frame.push_back(static_cast<char>((payload.size() >> 8) & 0xFF));
-        frame.push_back(static_cast<char>(payload.size() & 0xFF));
-    } else {
-        frame.push_back(127);
-        for (int shift = 56; shift >= 0; shift -= 8) {
-            frame.push_back(static_cast<char>((static_cast<uint64_t>(payload.size()) >> shift) & 0xFF));
-        }
-    }
-    frame += payload;
-    send(clientSocket, frame.c_str(), static_cast<int>(frame.size()), 0);
-}
-
-// Replies are plain JSON lines for raw TCP clients but must be wrapped in a WebSocket text frame for browsers: a raw
-// "{" byte is an invalid frame header and makes the browser drop the connection after the first reply.
-void LoopbackServer::SendText(SOCKET clientSocket, bool viaWebSocket, const std::string& text) {
-    if (clientSocket == INVALID_SOCKET) {
-        return;
-    }
-    if (viaWebSocket) {
-        std::string payload = text;
-        while (!payload.empty() && (payload.back() == '\n' || payload.back() == '\r')) {
-            payload.pop_back();
-        }
-        SendWebSocketFrame(clientSocket, 0x1, payload);
-    } else {
-        send(clientSocket, text.c_str(), static_cast<int>(text.length()), 0);
-    }
-}
-
-bool LoopbackServer::HandleWebSocketFrames(SOCKET clientSocket, std::string& buffer, bool& isAuthenticated, bool& touchedInput) {
+bool LoopbackServer::HandleWebSocketFrames(const std::shared_ptr<ClientConnection>& connection, std::string& buffer, bool& isAuthenticated,
+                                           bool& touchedInput) {
     while (buffer.size() >= 2) {
         const uint8_t* data = reinterpret_cast<const uint8_t*>(buffer.data());
         const bool isFinal = (data[0] & 0x80) != 0;
@@ -880,7 +950,7 @@ bool LoopbackServer::HandleWebSocketFrames(SOCKET clientSocket, std::string& buf
 
         // Reject before any arithmetic or allocation: a hostile length would otherwise wrap or exhaust memory.
         if (payloadLen > MaxWebSocketPayloadBytes || !isMasked) {
-            SendWebSocketFrame(clientSocket, 0x8, std::string());
+            connection->SendWebSocketFrame(0x8, std::string());
             return false;
         }
 
@@ -901,12 +971,12 @@ bool LoopbackServer::HandleWebSocketFrames(SOCKET clientSocket, std::string& buf
         buffer.erase(0, headerSize + payloadSize);
 
         if (opcode == 0x08) {
-            SendWebSocketFrame(clientSocket, 0x8, std::string()); // echo the close; the caller closes the socket once
+            connection->SendWebSocketFrame(0x8, std::string()); // echo the close; the caller closes the socket once
             return false;
         } else if (opcode == 0x09) {
-            SendWebSocketFrame(clientSocket, 0xA, payload);
+            connection->SendWebSocketFrame(0xA, payload);
         } else if ((opcode == 0x01 || opcode == 0x02) && isFinal) {
-            if (!payload.empty() && ProcessMessage(clientSocket, payload, isAuthenticated, true)) {
+            if (!payload.empty() && ProcessMessage(connection, payload, isAuthenticated, true)) {
                 touchedInput = true;
             }
         }
@@ -915,9 +985,12 @@ bool LoopbackServer::HandleWebSocketFrames(SOCKET clientSocket, std::string& buf
     return true;
 }
 
-bool LoopbackServer::ProcessMessage(SOCKET clientSocket, const std::string& line, bool& isAuthenticated, bool viaWebSocket) {
+bool LoopbackServer::ProcessMessage(const std::shared_ptr<ClientConnection>& connection, const std::string& line, bool& isAuthenticated,
+                                    bool viaWebSocket) {
     auto reply = [&](const char* text) {
-        SendText(clientSocket, viaWebSocket, text);
+        if (connection) {
+            connection->SendText(viaWebSocket, text);
+        }
     };
 
     std::string type = ExtractStringField(line, "type");
@@ -945,6 +1018,29 @@ bool LoopbackServer::ProcessMessage(SOCKET clientSocket, const std::string& line
 
     if (type == "ping") {
         reply("{\"status\":\"ok\",\"type\":\"pong\"}\n");
+        return false;
+    }
+
+    // Clipboard sync (docs/architecture.md section 26). It needs a connection the helper can push frames to, so only an
+    // authenticated WebSocket may use it; the one-shot HTTP path and the raw TCP line path refuse it and never subscribe.
+    // It is never an input command either: returning false keeps ReleaseAll-on-close exactly as it was.
+    if (IsClipboardControlType(type)) {
+        if (!viaWebSocket || !connection) {
+            reply("{\"status\":\"error\",\"error\":\"Clipboard sync requires a WebSocket connection\"}\n");
+            return false;
+        }
+        if (m_clipboardService == nullptr) {
+            reply("{\"status\":\"error\",\"error\":\"Clipboard sync is not available\"}\n");
+            return false;
+        }
+        if (connection->clipboardId == 0) {
+            const std::weak_ptr<ClientConnection> weakConnection = connection;
+            connection->clipboardId = m_clipboardService->Subscribe([weakConnection](const std::string& message) {
+                const std::shared_ptr<ClientConnection> target = weakConnection.lock();
+                return target != nullptr && target->SendWebSocketFrame(0x1, message);
+            });
+        }
+        m_clipboardService->HandleMessage(connection->clipboardId, line);
         return false;
     }
 

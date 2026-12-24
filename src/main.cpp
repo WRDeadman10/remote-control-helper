@@ -9,6 +9,9 @@
 #include "LoopbackServer.h"
 #include "ServiceHost.h"
 #include "WebRtcSender.h"
+#include "ClipboardSync.h"
+#include "WindowsClipboardBackend.h"
+#include "ScreenCapturer.h"
 #include "DataPaths.h"
 
 static std::atomic<bool> g_keepRunning(true);
@@ -190,9 +193,24 @@ int main(int argc, char* argv[]) {
 
     RemoteControl::SafetyManager safetyManager;
     RemoteControl::InputInjector injector(safetyManager);
+
+    // One clipboard service per process, shared by the loopback server (sender page, path A) and the native WebRTC sender
+    // (path B). The interactive helper and the --worker process each run their own copy of everything below; the SYSTEM
+    // service process (--service) only supervises the worker and has no clipboard of its own. It is declared before the
+    // sender and the server so it outlives both. Clipboard sync pauses while the emergency stop is active.
+    RemoteControl::WindowsClipboardBackend clipboardBackend([]() {
+        RemoteControl::ScreenCapturer::SwitchToActiveInputDesktop();
+    });
+    RemoteControl::ClipboardService clipboardService(clipboardBackend);
+    clipboardService.SetAllowedProvider([&safetyManager]() {
+        return !safetyManager.IsEmergencyStopped();
+    });
+
     RemoteControl::WebRtcSender webrtcSender(injector, safetyManager);
     RemoteControl::LoopbackServer server(port, token, requireAuth, injector, safetyManager);
+    webrtcSender.SetClipboardService(&clipboardService);
     server.SetWebRtcSender(&webrtcSender);
+    server.SetClipboardService(&clipboardService);
     for (const std::string& origin : preAllowedOrigins) {
         server.AllowOrigin(origin);
     }
@@ -246,6 +264,7 @@ int main(int argc, char* argv[]) {
 
     webrtcSender.Stop();
     server.Stop();
+    clipboardService.Stop();
     safetyManager.ReleaseAll();
     WSACleanup();
 

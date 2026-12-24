@@ -60,6 +60,9 @@ set(SOURCES
     src/ScreenCapturer.cpp
     src/H264Encoder.cpp
     src/WebRtcSender.cpp
+    src/ClipboardSync.cpp
+    src/ClipboardImage.cpp
+    src/WindowsClipboardBackend.cpp
 )
 
 set(HEADERS
@@ -76,6 +79,9 @@ set(HEADERS
     include/JsonLite.h
     include/HttpGuard.h
     include/HostStreamConfig.h
+    include/ClipboardSync.h
+    include/ClipboardImage.h
+    include/WindowsClipboardBackend.h
 )
 
 add_executable(remote-control-helper WIN32 ${SOURCES} ${HEADERS})
@@ -107,16 +113,24 @@ target_link_libraries(remote-control-helper PRIVATE
     mf
     wtsapi32
     userenv
+    ole32
+    windowscodecs
 )
 
-# Test executable for unit testing input mapping and validation
+# Test executable for unit testing input mapping, validation and clipboard sync (wire format, service logic with a fake
+# clipboard, WIC image conversion; it never touches the real clipboard)
 add_executable(helper-tests
     tests/test_main.cpp
     src/KeycodeMapper.cpp
     src/SafetyManager.cpp
     src/InputInjector.cpp
+    src/ClipboardSync.cpp
+    src/ClipboardImage.cpp
+    src/WindowsClipboardBackend.cpp
 )
 
 target_link_libraries(helper-tests PRIVATE
     user32
+    ole32
+    windowscodecs
 )

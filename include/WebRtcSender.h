@@ -8,6 +8,7 @@
 #include <atomic>
 #include <thread>
 #include <memory>
+#include "ClipboardSync.h"
 #include "HostStreamConfig.h"
 #include "ScreenCapturer.h"
 #include "H264Encoder.h"
@@ -26,6 +27,9 @@ public:
     bool Start(const NativeStreamConfig& config);
     void Stop();
     bool IsRunning() const;
+
+    // Clipboard sync over the viewers' control DataChannel (docs/architecture.md section 26, path B). Call before Start().
+    void SetClipboardService(ClipboardService* clipboardService);
 
     // True when this instance is not streaming but another helper instance holds the stream ownership lock.
     bool IsOwnedByOtherInstance() const;
@@ -54,6 +58,7 @@ private:
         std::shared_ptr<rtc::H264RtpPacketizer> packetizer;
         std::shared_ptr<rtc::DataChannel> controlDc;
         std::atomic<bool> trackOpen{false};
+        std::atomic<uint64_t> clipboardId{0};   // subscriber / owner id in the ClipboardService (0 = none)
     };
 
     void StopInternal();
@@ -77,6 +82,14 @@ private:
 
     void CaptureAndStreamLoop();
     void DispatchControlMessage(const std::string& jsonMsg);
+
+    // Entry point for every text message on a viewer's control DataChannel: clipboard messages go to the clipboard service
+    // (only from the viewer that holds the control lease), everything else keeps going to DispatchControlMessage.
+    void HandleControlChannelMessage(const std::shared_ptr<PeerSession>& session, const std::string& jsonMsg);
+    // Disables the clipboard subscription of every session that is not the active controller.
+    void ApplyClipboardLease();
+    void ResetClipboardLease();
+    void ReleaseClipboardSession(const std::shared_ptr<PeerSession>& session);
 
     static std::string ExtractJsonString(const std::string& json, const std::string& key);
     static float ExtractJsonFloat(const std::string& json, const std::string& key, float def = 0.0f);
@@ -105,6 +118,9 @@ private:
 
     std::map<std::string, std::shared_ptr<PeerSession>> m_peers;
     std::mutex m_peersMutex;
+
+    ClipboardService* m_clipboard = nullptr;
+    ClipboardLeaseTracker m_leaseTracker;
 
     ScreenCapturer m_capturer;
     H264Encoder m_encoder;

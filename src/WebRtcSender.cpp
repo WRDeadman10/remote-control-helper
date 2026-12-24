@@ -35,6 +35,43 @@ static std::wstring GetHostConfigPath() {
     return GetDataDirectory() + L"\\host-stream.json";
 }
 
+// Reads a JSON boolean. False when the key is missing or not a boolean (ExtractBool falls back to the default, so a key
+// that gives different answers for two defaults is not there).
+static bool TryReadJsonBool(const std::string& json, const char* key, bool& value) {
+    const bool whenDefaultFalse = JsonLite::ExtractBool(json, key, false);
+    const bool whenDefaultTrue = JsonLite::ExtractBool(json, key, true);
+    if (whenDefaultFalse != whenDefaultTrue) {
+        return false;
+    }
+    value = whenDefaultFalse;
+    return true;
+}
+
+// Sends one clipboard message on a viewer's control channel. A large picture is hundreds of messages, so this waits while the
+// channel's send buffer is full instead of queueing megabytes on a slow link; it gives up after a few seconds or when the
+// channel closes.
+static bool SendOnControlChannel(const std::shared_ptr<rtc::DataChannel>& channel, const std::string& message) {
+    constexpr size_t MaxBufferedBytes = 1024 * 1024;
+    constexpr int MaxWaitMs = 5000;
+    int waitedMs = 0;
+    while (channel->isOpen() && channel->bufferedAmount() > MaxBufferedBytes) {
+        if (waitedMs >= MaxWaitMs) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        waitedMs += 5;
+    }
+    if (!channel->isOpen()) {
+        return false;
+    }
+    try {
+        channel->send(std::string(message));
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
 WebRtcSender::WebRtcSender(InputInjector& injector, SafetyManager& safetyManager)
     : m_injector(injector),
       m_safetyManager(safetyManager),
@@ -51,6 +88,10 @@ WebRtcSender::WebRtcSender(InputInjector& injector, SafetyManager& safetyManager
 
 WebRtcSender::~WebRtcSender() {
     Stop();
+}
+
+void WebRtcSender::SetClipboardService(ClipboardService* clipboardService) {
+    m_clipboard = clipboardService;
 }
 
 bool WebRtcSender::ParsePersistedConfig(const std::string& content, NativeStreamConfig& outConfig) {
@@ -175,6 +216,8 @@ void WebRtcSender::CloseWebSocket() {
     }
     m_wsConnected.store(false);
     m_roomJoined.store(false);
+    // Without the signaling connection nobody can tell who holds the control lease.
+    ResetClipboardLease();
 }
 
 bool WebRtcSender::Start(const NativeStreamConfig& config) {
@@ -329,6 +372,7 @@ void WebRtcSender::ConnectWebSocket() {
         std::cout << "[WEBRTC] Socket.IO WebSocket closed." << std::endl;
         m_wsConnected.store(false);
         m_roomJoined.store(false);
+        ResetClipboardLease();
     });
 
     ws->onError([this](std::string err) {
@@ -494,6 +538,26 @@ void WebRtcSender::HandleSocketIoEvent(const std::string& eventName, const std::
         }
     } else if (eventName == "control:input") {
         DispatchControlMessage(jsonPayload);
+    } else if (eventName == "control:controller-joined") {
+        // Clipboard sync follows the control lease (docs/architecture.md 26.5): only the active controller may use it.
+        const std::string controllerId = ExtractJsonString(jsonPayload, "controllerId");
+        if (!controllerId.empty()) {
+            m_leaseTracker.OnControllerJoined(controllerId);
+            ApplyClipboardLease();
+        }
+    } else if (eventName == "control:controller-left") {
+        m_leaseTracker.OnControllerLeft(ExtractJsonString(jsonPayload, "controllerId"));
+        ApplyClipboardLease();
+    } else if (eventName == "control:state") {
+        bool enabled = true;
+        bool hasController = false;
+        if (TryReadJsonBool(jsonPayload, "enabled", enabled) && !enabled) {
+            m_leaseTracker.OnControlState(false, std::string()); // control switched off: the lease is gone
+            ApplyClipboardLease();
+        } else if (TryReadJsonBool(jsonPayload, "hasController", hasController)) {
+            m_leaseTracker.OnControlState(hasController, ExtractJsonString(jsonPayload, "controllerId"));
+            ApplyClipboardLease();
+        }
     }
 }
 
@@ -583,9 +647,17 @@ void WebRtcSender::CreatePeerForViewer(const std::string& viewerId) {
     });
 
     session->controlDc = session->pc->createDataChannel("lancam-control");
-    session->controlDc->onMessage([this](rtc::message_variant msg) {
+    if (m_clipboard != nullptr) {
+        // Host clipboard changes are pushed to the viewer on this channel, but only once the viewer is the active
+        // controller and has subscribed.
+        session->clipboardId.store(m_clipboard->Subscribe([weakSession](const std::string& message) {
+            const std::shared_ptr<PeerSession> target = weakSession.lock();
+            return target != nullptr && target->controlDc != nullptr && SendOnControlChannel(target->controlDc, message);
+        }));
+    }
+    session->controlDc->onMessage([this, weakSession](rtc::message_variant msg) {
         if (std::holds_alternative<std::string>(msg)) {
-            DispatchControlMessage(std::get<std::string>(msg));
+            HandleControlChannelMessage(weakSession.lock(), std::get<std::string>(msg));
         }
     });
 
@@ -607,6 +679,7 @@ void WebRtcSender::RemovePeer(const std::string& viewerId) {
             m_peers.erase(it);
         }
     }
+    ReleaseClipboardSession(removed);
     if (removed && removed->pc) {
         try {
             removed->pc->close();
@@ -621,6 +694,7 @@ void WebRtcSender::CloseAllPeers() {
         copy.swap(m_peers);
     }
     for (auto& kv : copy) {
+        ReleaseClipboardSession(kv.second);
         if (kv.second && kv.second->pc) {
             try {
                 kv.second->pc->close();
@@ -806,6 +880,58 @@ void WebRtcSender::DispatchControlMessage(const std::string& jsonMsg) {
         }
     } else if (type == "release_all") {
         m_safetyManager.ReleaseAll();
+    }
+}
+
+void WebRtcSender::HandleControlChannelMessage(const std::shared_ptr<PeerSession>& session, const std::string& jsonMsg) {
+    if (!IsClipboardControlType(ExtractJsonString(jsonMsg, "type"))) {
+        DispatchControlMessage(jsonMsg);
+        return;
+    }
+    // Path B lease rule (docs/architecture.md 26.5): a clipboard or clipboard_subscribe message is honoured only when this
+    // viewer is the active controller, otherwise it is dropped silently. The service attaches to the input desktop itself.
+    if (m_clipboard == nullptr || !session || !m_leaseTracker.IsActiveController(session->peerId)) {
+        return;
+    }
+    const uint64_t clipboardId = session->clipboardId.load();
+    if (clipboardId != 0) {
+        m_clipboard->HandleMessage(clipboardId, jsonMsg);
+    }
+}
+
+void WebRtcSender::ApplyClipboardLease() {
+    if (m_clipboard == nullptr) {
+        return;
+    }
+    const std::string controllerId = m_leaseTracker.ActiveController();
+    std::vector<uint64_t> toDisable;
+    {
+        std::lock_guard<std::mutex> lock(m_peersMutex);
+        for (const auto& entry : m_peers) {
+            const std::shared_ptr<PeerSession>& session = entry.second;
+            const uint64_t clipboardId = session ? session->clipboardId.load() : 0;
+            if (clipboardId != 0 && (controllerId.empty() || session->peerId != controllerId)) {
+                toDisable.push_back(clipboardId);
+            }
+        }
+    }
+    for (uint64_t clipboardId : toDisable) {
+        m_clipboard->SetSubscribed(clipboardId, false);
+    }
+}
+
+void WebRtcSender::ResetClipboardLease() {
+    m_leaseTracker.Reset();
+    ApplyClipboardLease();
+}
+
+void WebRtcSender::ReleaseClipboardSession(const std::shared_ptr<PeerSession>& session) {
+    if (m_clipboard == nullptr || !session) {
+        return;
+    }
+    const uint64_t clipboardId = session->clipboardId.exchange(0);
+    if (clipboardId != 0) {
+        m_clipboard->Remove(clipboardId);
     }
 }
 

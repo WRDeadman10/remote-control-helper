@@ -6,6 +6,7 @@
 #include <atomic>
 #include <deque>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -16,6 +17,7 @@
 namespace RemoteControl {
 
 class WebRtcSender;
+class ClipboardService;
 
 class LoopbackServer {
 public:
@@ -24,6 +26,9 @@ public:
     ~LoopbackServer();
 
     void SetWebRtcSender(WebRtcSender* webrtcSender);
+    // Enables clipboard sync on WebSocket connections (docs/architecture.md section 26). Without a service the clipboard
+    // messages are answered with an error.
+    void SetClipboardService(ClipboardService* clipboardService);
     bool Start();
     void Stop();
     bool IsRunning() const;
@@ -36,12 +41,17 @@ public:
 private:
     enum class OriginVerdict { NoOrigin, Authorized, Unauthorized, Malformed };
 
+    // One accepted connection: serialises every write (the clipboard watcher pushes frames from another thread) and
+    // refuses writes once the socket is closed.
+    class ClientConnection;
+
     int m_port;
     std::string m_authToken;
     bool m_requireAuth;
     InputInjector& m_injector;
     SafetyManager& m_safetyManager;
     WebRtcSender* m_webrtcSender = nullptr;
+    ClipboardService* m_clipboardService = nullptr;
 
     SOCKET m_listenSocket;
     std::atomic<bool> m_isRunning;
@@ -58,12 +68,15 @@ private:
     void ServerLoop();
     void HandleClient(SOCKET clientSocket);
     // Returns true when the message was an input command (so the connection must release held keys when it closes).
-    bool ProcessMessage(SOCKET clientSocket, const std::string& line, bool& isAuthenticated, bool viaWebSocket);
+    // connection is null for the one-shot HTTP /input path, which has no channel to reply on.
+    bool ProcessMessage(const std::shared_ptr<ClientConnection>& connection, const std::string& line, bool& isAuthenticated,
+                        bool viaWebSocket);
 
     bool HandleHttpRequest(SOCKET clientSocket, const std::string& request, bool& isWebSocket);
     bool HandleWebSocketHandshake(SOCKET clientSocket, const HttpGuard::HttpRequest& request);
     // Returns false when the connection must be closed.
-    bool HandleWebSocketFrames(SOCKET clientSocket, std::string& buffer, bool& isAuthenticated, bool& touchedInput);
+    bool HandleWebSocketFrames(const std::shared_ptr<ClientConnection>& connection, std::string& buffer, bool& isAuthenticated,
+                               bool& touchedInput);
 
     OriginVerdict EvaluateOrigin(const HttpGuard::HttpRequest& request, std::string& normalizedOrigin);
     bool IsOriginAuthorized(const std::string& normalizedOrigin);
@@ -71,8 +84,6 @@ private:
     void LoadAllowedOrigins();
     void PersistAllowedOrigin(const std::string& normalizedOrigin);
 
-    static void SendText(SOCKET clientSocket, bool viaWebSocket, const std::string& text);
-    static void SendWebSocketFrame(SOCKET clientSocket, uint8_t opcode, const std::string& payload);
     static std::string BuildJsonResponse(int status, const char* statusText, const std::string& body, const std::string& corsOrigin);
 
     static std::string ExtractStringField(const std::string& json, const std::string& key);
