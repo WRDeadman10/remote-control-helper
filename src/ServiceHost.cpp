@@ -1,10 +1,13 @@
 #include "ServiceHost.h"
 #include "DataPaths.h"
+#include "HostStreamConfig.h"
 #include <wtsapi32.h>
 #include <userenv.h>
+#include <aclapi.h>
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#include <thread>
 #include <vector>
 
 namespace RemoteControl {
@@ -261,9 +264,144 @@ HANDLE ServiceHost::LaunchWorkerInConsoleSession(DWORD sessionId, const std::wst
     return pi.hProcess;
 }
 
+// The worker runs as SYSTEM, so it must not take orders from programs on this PC: it has no local server. The helper that
+// web pages talk to runs with the rights of the person who is signed in, and hands requests over through the data directory.
+bool ServiceHost::LaunchHelperForUser(DWORD sessionId, const std::wstring& exePath) {
+    HANDLE userToken = nullptr;
+    if (!WTSQueryUserToken(sessionId, &userToken)) {
+        return false; // nobody has signed in to this session yet
+    }
+    LPVOID envBlock = nullptr;
+    CreateEnvironmentBlock(&envBlock, userToken, FALSE);
+
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    si.lpDesktop = const_cast<LPWSTR>(L"winsta0\\default");
+    PROCESS_INFORMATION pi = {};
+    std::wstring cmdLine = L"\"" + exePath + L"\"";
+    const BOOL created = CreateProcessAsUserW(userToken, nullptr, const_cast<LPWSTR>(cmdLine.c_str()), nullptr, nullptr, FALSE,
+        CREATE_NO_WINDOW | (envBlock ? CREATE_UNICODE_ENVIRONMENT : 0), envBlock, nullptr, &si, &pi);
+    if (envBlock) {
+        DestroyEnvironmentBlock(envBlock);
+    }
+    CloseHandle(userToken);
+    if (!created) {
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+// Files written by the service could not be replaced by the user's helper, so "Stop" had no effect on the worker.
+void ServiceHost::PrepareDataDirectory() {
+    std::wstring dir = GetDataDirectory();
+    const DWORD attributes = GetFileAttributesW(dir.c_str());
+    if (dir.empty() || attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        return; // a link: the rights would be given on the folder it points to
+    }
+    PACL oldAcl = nullptr;
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    if (GetNamedSecurityInfoW(dir.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &oldAcl, nullptr,
+                              &descriptor) != ERROR_SUCCESS) {
+        return;
+    }
+    BYTE sidBuffer[SECURITY_MAX_SID_SIZE] = {0};
+    DWORD sidSize = sizeof(sidBuffer);
+    PACL newAcl = nullptr;
+    if (CreateWellKnownSid(WinInteractiveSid, nullptr, sidBuffer, &sidSize)) {
+        EXPLICIT_ACCESSW access = {};
+        access.grfAccessPermissions = FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE;
+        access.grfAccessMode = GRANT_ACCESS;
+        access.grfInheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
+        access.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+        access.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+        access.Trustee.ptstrName = reinterpret_cast<LPWSTR>(sidBuffer);
+        if (SetEntriesInAclW(1, &access, oldAcl, &newAcl) == ERROR_SUCCESS) {
+            SetNamedSecurityInfoW(const_cast<LPWSTR>(dir.c_str()), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, newAcl, nullptr);
+        }
+    }
+    if (newAcl) {
+        LocalFree(newAcl);
+    }
+    LocalFree(descriptor);
+}
+
+static constexpr const wchar_t* ApprovedServersKey = L"SOFTWARE\\LanCameraRemoteControl\\ApprovedServers";
+
+bool ServiceHost::IsServerApproved(const std::string& serverOrigin) {
+    static constexpr ULONGLONG AskAgainMs = 10ULL * 60ULL * 1000ULL;
+    static std::atomic<bool> isDialogOpen(false);
+    static std::string refusedOrigin;
+    static ULONGLONG refusedAtMs = 0;
+
+    if (serverOrigin.empty()) {
+        return false;
+    }
+    const std::wstring name(serverOrigin.begin(), serverOrigin.end());
+    DWORD approved = 0;
+    DWORD size = sizeof(approved);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, ApprovedServersKey, name.c_str(), RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY, nullptr,
+                     &approved, &size) == ERROR_SUCCESS && approved == 1) {
+        return true;
+    }
+    if (isDialogOpen.load() || (refusedOrigin == serverOrigin && GetTickCount64() - refusedAtMs < AskAgainMs)) {
+        return false;
+    }
+
+    isDialogOpen.store(true);
+    std::thread([name, serverOrigin]() {
+        const std::wstring text = L"LAN Camera wants to stream this screen in the background to\n\n    " + name +
+            L"\n\nand let people you give the Control PIN to use the mouse and keyboard, also while the PC is locked and in "
+            L"administrator prompts.\n\nOnly allow this if you started it yourself and trust that server.\n\nAllow it?";
+        const int answer = MessageBoxW(nullptr, text.c_str(), L"LAN Camera background screen service",
+                                       MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND);
+        if (answer == IDYES) {
+            const DWORD yes = 1;
+            HKEY key = nullptr;
+            if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, ApprovedServersKey, 0, nullptr, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, nullptr, &key,
+                                nullptr) == ERROR_SUCCESS) {
+                RegSetValueExW(key, name.c_str(), 0, REG_DWORD, reinterpret_cast<const BYTE*>(&yes), sizeof(yes));
+                RegCloseKey(key);
+            }
+        } else {
+            refusedOrigin = serverOrigin;
+            refusedAtMs = GetTickCount64();
+        }
+        isDialogOpen.store(false);
+    }).detach();
+    return false;
+}
+
+// The person who asks must be the person whose session is moved; otherwise any account of this PC could put somebody
+// else's unlocked desktop on its screen.
+static bool IsRequestFromSessionUser(const std::wstring& requestPath, DWORD sessionId) {
+    PSID owner = nullptr;
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    if (GetNamedSecurityInfoW(requestPath.c_str(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &owner, nullptr, nullptr, nullptr,
+                              &descriptor) != ERROR_SUCCESS) {
+        return false;
+    }
+    // Files of an elevated program belong to the Administrators group.
+    bool isAllowed = IsWellKnownSid(owner, WinBuiltinAdministratorsSid) || IsWellKnownSid(owner, WinLocalSystemSid);
+    HANDLE userToken = nullptr;
+    if (!isAllowed && WTSQueryUserToken(sessionId, &userToken)) {
+        BYTE buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE] = {0};
+        DWORD size = 0;
+        if (GetTokenInformation(userToken, TokenUser, buffer, sizeof(buffer), &size)) {
+            isAllowed = EqualSid(owner, reinterpret_cast<TOKEN_USER*>(buffer)->User.Sid) != FALSE;
+        }
+        CloseHandle(userToken);
+    }
+    LocalFree(descriptor);
+    return isAllowed;
+}
+
 static constexpr DWORD InvalidSessionId = 0xFFFFFFFF;
 static constexpr ULONGLONG SessionSwitchDebounceMs = 4000;
 static constexpr ULONGLONG RdpRequestMaxAgeMs = 30000;
+static constexpr ULONGLONG KeepScreenDelayMs = 2000;
+static constexpr ULONGLONG UserHelperRetryMs = 3000;
 
 // Returns the WTS connection state of a session, or -1 when the session no longer exists.
 static int QuerySessionState(DWORD sessionId, std::wstring& outWinStation) {
@@ -367,9 +505,13 @@ void ServiceHost::ServiceWorkerLoop() {
     DWORD currentSessionId = InvalidSessionId;
     DWORD pendingSessionId = InvalidSessionId;
     ULONGLONG pendingSinceMs = 0;
+    DWORD userHelperSessionId = InvalidSessionId; // session in which the signed-in user's helper was started
+    ULONGLONG userHelperTriedMs = 0;
+    PrepareDataDirectory();
 
     while (s_running.load()) {
         ProcessRdpTransferRequest();
+        KeepStreamedScreenOn(currentSessionId);
 
         DWORD activeSessionId = GetTargetSessionId(currentSessionId);
         if (activeSessionId == InvalidSessionId) {
@@ -412,6 +554,13 @@ void ServiceHost::ServiceWorkerLoop() {
             }
         }
 
+        if (hWorker && userHelperSessionId != currentSessionId && GetTickCount64() - userHelperTriedMs >= UserHelperRetryMs) {
+            userHelperTriedMs = GetTickCount64();
+            if (LaunchHelperForUser(currentSessionId, exePath)) {
+                userHelperSessionId = currentSessionId;
+            }
+        }
+
         HANDLE waitHandles[2] = { s_stopEvent, hWorker ? hWorker : s_stopEvent };
         DWORD count = hWorker ? 2 : 1;
         WaitForMultipleObjects(count, waitHandles, FALSE, 500);
@@ -423,6 +572,45 @@ void ServiceHost::ServiceWorkerLoop() {
     }
 }
 
+// After "Disconnect RDP (Keep Screen)" the user may connect with RDP again. Closing that window the normal way switches
+// the desktop off, and a stream of it with it, so it goes back to the PC's own screen. Only for a stream that was handed
+// over with that button: it leaves the desktop unlocked there, which nobody should get without having asked for it.
+void ServiceHost::KeepStreamedScreenOn(DWORD workerSessionId) {
+    static ULONGLONG disconnectedSinceMs = 0;
+    static bool wasTried = false;
+
+    std::wstring winStation;
+    if (workerSessionId == InvalidSessionId || workerSessionId == 0 ||
+        QuerySessionState(workerSessionId, winStation) != static_cast<int>(WTSDisconnected)) {
+        disconnectedSinceMs = 0;
+        wasTried = false;
+        return;
+    }
+    const ULONGLONG nowMs = GetTickCount64();
+    if (disconnectedSinceMs == 0) {
+        disconnectedSinceMs = nowMs;
+    }
+    // An RDP reconnect also looks disconnected for a moment. It has to be faster than SessionSwitchDebounceMs, which
+    // would move the worker to the logon screen.
+    if (wasTried || nowMs - disconnectedSinceMs < KeepScreenDelayMs) {
+        return;
+    }
+    wasTried = true;
+
+    std::string content;
+    NativeStreamConfig config;
+    if (!ReadSmallFile(GetDataDirectory() + L"\\host-stream.json", content) || !ParseHostStreamConfig(content, config) ||
+        !config.autoStart || !config.keepScreen) {
+        return;
+    }
+    // Somebody else working at the PC must not be thrown out.
+    if (QuerySessionState(WTSGetActiveConsoleSessionId(), winStation) == static_cast<int>(WTSActive)) {
+        return;
+    }
+    std::string message;
+    MoveSessionToConsole(workerSessionId, message);
+}
+
 // Runs inside the SYSTEM service: executes a transfer requested by an unprivileged helper.
 void ServiceHost::ProcessRdpTransferRequest() {
     std::wstring requestPath = GetRdpRequestPath();
@@ -430,9 +618,21 @@ void ServiceHost::ProcessRdpTransferRequest() {
     if (!GetFileAttributesExW(requestPath.c_str(), GetFileExInfoStandard, &info)) {
         return;
     }
+    const DWORD dirAttributes = GetFileAttributesW(GetDataDirectory().c_str());
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || dirAttributes == INVALID_FILE_ATTRIBUTES ||
+        (dirAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        return; // a link: SYSTEM would read and delete whatever it points to
+    }
 
     std::string content;
     bool readOk = ReadSmallFile(requestPath, content);
+    std::string requesterSession;
+    {
+        std::istringstream lines(content);
+        std::getline(lines, requesterSession);
+        std::getline(lines, requesterSession);
+    }
+    const bool isOwnSession = IsRequestFromSessionUser(requestPath, static_cast<DWORD>(std::strtoul(requesterSession.c_str(), nullptr, 10)));
     DeleteFileW(requestPath.c_str());
     if (!readOk) {
         return;
@@ -466,13 +666,10 @@ void ServiceHost::ProcessRdpTransferRequest() {
         requestedSession = static_cast<DWORD>(std::stoul(sessionText));
     } catch (...) {}
 
-    std::string message;
-    bool ok = DisconnectRdpToConsole(message, requestedSession);
+    std::string message = "Only the user of this Windows session can move it to the PC's screen.";
+    bool ok = isOwnSession && DisconnectRdpToConsole(message, requestedSession, true);
 
-    std::ofstream out(GetRdpResultPath(), std::ios::trunc | std::ios::binary);
-    if (out.is_open()) {
-        out << nonce << "\n" << (ok ? "ok" : "fail") << "\n" << message << "\n";
-    }
+    WriteFileFresh(GetRdpResultPath(), nonce + "\n" + (ok ? "ok" : "fail") + "\n" + message + "\n");
 }
 
 bool ServiceHost::RequestRdpTransfer(std::string& outMessage) {
@@ -484,13 +681,9 @@ bool ServiceHost::RequestRdpTransfer(std::string& outMessage) {
     }
 
     std::string nonce = std::to_string(GetTickCount64()) + "-" + std::to_string(GetCurrentProcessId());
-    {
-        std::ofstream out(GetRdpRequestPath(), std::ios::trunc | std::ios::binary);
-        if (!out.is_open()) {
-            outMessage = "Could not write the RDP transfer request file.";
-            return false;
-        }
-        out << nonce << "\n" << ownSession << "\n";
+    if (!WriteFileFresh(GetRdpRequestPath(), nonce + "\n" + std::to_string(ownSession) + "\n")) {
+        outMessage = "Could not write the RDP transfer request file.";
+        return false;
     }
 
     for (int attempt = 0; attempt < 50; ++attempt) {
@@ -518,7 +711,7 @@ bool ServiceHost::RequestRdpTransfer(std::string& outMessage) {
     return false;
 }
 
-bool ServiceHost::DisconnectRdpToConsole(std::string& outMessage, DWORD preferredSessionId) {
+bool ServiceHost::DisconnectRdpToConsole(std::string& outMessage, DWORD preferredSessionId, bool isExact) {
     PWTS_SESSION_INFOW sessions = nullptr;
     DWORD count = 0;
     if (!WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &sessions, &count)) {
@@ -535,7 +728,7 @@ bool ServiceHost::DisconnectRdpToConsole(std::string& outMessage, DWORD preferre
                     rdpSessionId = sessions[i].SessionId;
                     break;
                 }
-                if (rdpSessionId == InvalidSessionId) {
+                if (rdpSessionId == InvalidSessionId && !isExact) {
                     rdpSessionId = sessions[i].SessionId;
                 }
             }
@@ -548,10 +741,18 @@ bool ServiceHost::DisconnectRdpToConsole(std::string& outMessage, DWORD preferre
         return false;
     }
 
+    if (!MoveSessionToConsole(rdpSessionId, outMessage)) {
+        return false;
+    }
+    outMessage = "Transferred RDP session " + std::to_string(rdpSessionId) + " to console.";
+    return true;
+}
+
+bool ServiceHost::MoveSessionToConsole(DWORD sessionId, std::string& outMessage) {
     wchar_t sysDir[MAX_PATH] = {0};
     GetSystemDirectoryW(sysDir, MAX_PATH);
     std::wstring tsconPath = std::wstring(sysDir) + L"\\tscon.exe";
-    std::wstring cmdLine = L"\"" + tsconPath + L"\" " + std::to_wstring(rdpSessionId) + L" /dest:console";
+    std::wstring cmdLine = L"\"" + tsconPath + L"\" " + std::to_wstring(sessionId) + L" /dest:console";
 
     STARTUPINFOW si = {};
     si.cb = sizeof(si);
@@ -573,8 +774,6 @@ bool ServiceHost::DisconnectRdpToConsole(std::string& outMessage, DWORD preferre
         outMessage = "tscon.exe exited with code " + std::to_string(exitCode) + " (requires SYSTEM; install the LAN Camera service).";
         return false;
     }
-
-    outMessage = "Transferred RDP session " + std::to_string(rdpSessionId) + " to console.";
     return true;
 }
 

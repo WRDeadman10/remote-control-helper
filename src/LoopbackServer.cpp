@@ -5,6 +5,7 @@
 #include "DataPaths.h"
 #include "JsonLite.h"
 #include <ws2tcpip.h>
+#include <iphlpapi.h>
 #include <shlobj.h>
 #include <wincrypt.h>
 #include <algorithm>
@@ -45,6 +46,38 @@ bool HasInteractiveDesktop() {
         return false;
     }
     return (flags.dwFlags & WSF_VISIBLE) != 0;
+}
+
+// 127.0.0.1 is shared by everybody signed in to this PC. A page of another user must not control this user's desktop.
+bool IsFromOtherUserSession(SOCKET clientSocket) {
+    sockaddr_in peer = {};
+    int peerLength = sizeof(peer);
+    if (getpeername(clientSocket, reinterpret_cast<sockaddr*>(&peer), &peerLength) != 0) {
+        return false;
+    }
+    std::vector<BYTE> buffer(64 * 1024);
+    DWORD size = static_cast<DWORD>(buffer.size());
+    DWORD result = GetExtendedTcpTable(buffer.data(), &size, FALSE, AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS, 0);
+    if (result == ERROR_INSUFFICIENT_BUFFER) {
+        buffer.resize(size + 4096);
+        size = static_cast<DWORD>(buffer.size());
+        result = GetExtendedTcpTable(buffer.data(), &size, FALSE, AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS, 0);
+    }
+    if (result != NO_ERROR) {
+        return false;
+    }
+    DWORD ownSession = 0;
+    ProcessIdToSessionId(GetCurrentProcessId(), &ownSession);
+    const auto* table = reinterpret_cast<const MIB_TCPTABLE_OWNER_PID*>(buffer.data());
+    for (DWORD i = 0; i < table->dwNumEntries; ++i) {
+        const MIB_TCPROW_OWNER_PID& row = table->table[i];
+        if (row.dwLocalAddr == peer.sin_addr.s_addr && static_cast<u_short>(row.dwLocalPort) == peer.sin_port) {
+            DWORD peerSession = 0;
+            // Session 0 holds services, for example a LAN Camera server installed as one.
+            return ProcessIdToSessionId(row.dwOwningPid, &peerSession) && peerSession != ownSession && peerSession != 0;
+        }
+    }
+    return false;
 }
 
 std::wstring LocalAppDataLanCameraDir() {
@@ -190,10 +223,8 @@ static void WriteHelperPortFile(int port) {
     std::wstring dataDir = GetDataDirectory();
     if (!dataDir.empty()) {
         std::wstring filePath = dataDir + L"\\helper-port.json";
-        std::ofstream ofs(filePath, std::ios::trunc);
-        if (ofs.is_open()) {
-            ofs << "{\"port\":" << port << ",\"pid\":" << GetCurrentProcessId() << "}\n";
-            ofs.close();
+        if (!WriteFileFresh(filePath, "{\"port\":" + std::to_string(port) + ",\"pid\":" + std::to_string(GetCurrentProcessId()) + "}\n")) {
+            std::cerr << "[SERVER] Could not write helper-port.json: " << GetLastError() << std::endl;
         }
     }
     if (IsDataDirectoryOverridden()) {
@@ -208,6 +239,27 @@ static void WriteHelperPortFile(int port) {
             ofs << "{\"port\":" << port << ",\"pid\":" << GetCurrentProcessId() << "}\n";
             ofs.close();
         }
+    }
+}
+
+static void RemoveHelperPortFile(const std::wstring& dir) {
+    if (dir.empty()) {
+        return;
+    }
+    const std::wstring filePath = dir + L"\\helper-port.json";
+    std::ifstream ifs(filePath);
+    std::stringstream content;
+    content << ifs.rdbuf();
+    ifs.close();
+    if (JsonLite::ExtractInt(content.str(), "pid", 0) == static_cast<int>(GetCurrentProcessId())) {
+        DeleteFileW(filePath.c_str());
+    }
+}
+
+void LoopbackServer::ForgetRefusals() {
+    std::unique_lock<std::mutex> lock(m_promptMutex, std::try_to_lock);
+    if (lock.owns_lock()) { // otherwise a dialog is open at this moment
+        m_deniedUntilMs.clear();
     }
 }
 
@@ -275,7 +327,8 @@ bool LoopbackServer::IsOriginAuthorized(const std::string& normalizedOrigin) {
 // Asks the person at the PC whether a web page may use this helper. Only one dialog is shown at a time, a refused origin
 // is not asked again for ten minutes, and at most three dialogs appear per ten minutes, so a hostile page cannot nag or
 // click-fatigue the user into saying yes.
-bool LoopbackServer::RequestOriginConsent(const std::string& normalizedOrigin) {
+bool LoopbackServer::RequestOriginConsent(const std::string& normalizedOrigin, int& retryAfterSeconds) {
+    retryAfterSeconds = 0;
     std::lock_guard<std::mutex> promptLock(m_promptMutex);
     if (IsOriginAuthorized(normalizedOrigin)) {
         return true;
@@ -284,12 +337,14 @@ bool LoopbackServer::RequestOriginConsent(const std::string& normalizedOrigin) {
     ULONGLONG now = GetTickCount64();
     auto denied = m_deniedUntilMs.find(normalizedOrigin);
     if (denied != m_deniedUntilMs.end() && denied->second > now) {
+        retryAfterSeconds = static_cast<int>((denied->second - now) / 1000) + 1;
         return false;
     }
     while (!m_promptTimesMs.empty() && now - m_promptTimesMs.front() > ConsentWindowMs) {
         m_promptTimesMs.pop_front();
     }
     if (m_promptTimesMs.size() >= MaxConsentPromptsPerWindow) {
+        retryAfterSeconds = static_cast<int>((m_promptTimesMs.front() + ConsentWindowMs - now) / 1000) + 1;
         std::cerr << "[SERVER] Too many consent prompts; refusing " << normalizedOrigin << std::endl;
         return false;
     }
@@ -431,6 +486,10 @@ void LoopbackServer::Stop() {
     }
 
     m_safetyManager.ReleaseAll();
+    RemoveHelperPortFile(GetDataDirectory());
+    if (!IsDataDirectoryOverridden()) {
+        RemoveHelperPortFile(LocalAppDataLanCameraDir());
+    }
     std::cout << "[SERVER] Stopped." << std::endl;
 }
 
@@ -512,11 +571,18 @@ void LoopbackServer::HandleClient(SOCKET clientSocket) {
         send(clientSocket, response.c_str(), static_cast<int>(response.length()), 0);
     };
 
+    const bool isForeignSession = IsFromOtherUserSession(clientSocket);
+
     try {
         while (m_isRunning.load()) {
             int bytesRead = recv(clientSocket, recvBuffer, sizeof(recvBuffer), 0);
             if (bytesRead <= 0) {
                 break; // Client disconnected, timed out or error
+            }
+
+            if (isForeignSession) {
+                rejectAndClose(403, "Forbidden", "wrong_session");
+                break;
             }
 
             buffer.append(recvBuffer, bytesRead);
@@ -598,7 +664,11 @@ void LoopbackServer::HandleClient(SOCKET clientSocket) {
                 break;
             }
 
-            // Normal line-delimited JSON (the Node.js control bridge over plain TCP)
+            // Normal line-delimited JSON (the Node.js control bridge over plain TCP). Anything else, for example the TLS
+            // greeting of a browser, is not a client of ours and must not be searched for commands.
+            if (!persistentChannel && buffer[0] != '{') {
+                break;
+            }
             persistentChannel = true;
             liftTimeout();
             size_t newlinePos = 0;
@@ -611,6 +681,9 @@ void LoopbackServer::HandleClient(SOCKET clientSocket) {
                 }
 
                 if (!line.empty()) {
+                    if (line.front() != '{') {
+                        throw std::runtime_error("a line that is not a JSON object");
+                    }
                     if (ProcessMessage(connection, line, isAuthenticated, false)) {
                         touchedInput = true;
                     }
@@ -725,7 +798,8 @@ bool LoopbackServer::HandleHttpRequest(SOCKET clientSocket, const std::string& r
     //    stream (server address, room) to pages that are allowed to use the helper.
     if (request.method == "GET" && (request.path == "/" || request.path == "/health" || request.path == "/status" || request.path == "/ping")) {
         std::string body = std::string("{\"status\":\"ok\",\"running\":true,\"authorized\":") + (mayUse ? "true" : "false") +
-                           ",\"heldKeys\":" + std::to_string(m_safetyManager.GetHeldKeyCount());
+                           ",\"heldKeys\":" + std::to_string(m_safetyManager.GetHeldKeyCount()) +
+                           ",\"emergencyStop\":" + (m_safetyManager.IsEmergencyStopped() ? "true" : "false");
         if (mayUse) {
             body += ",\"nativeStream\":" + (m_webrtcSender ? m_webrtcSender->GetStatusJson() : std::string("null"));
         }
@@ -740,9 +814,13 @@ bool LoopbackServer::HandleHttpRequest(SOCKET clientSocket, const std::string& r
             respond(200, "OK", "{\"success\":true,\"authorized\":true}\n");
             return false;
         }
-        const bool allowed = !origin.empty() && RequestOriginConsent(origin);
+        int retryAfterSeconds = 0;
+        const bool allowed = !origin.empty() && RequestOriginConsent(origin, retryAfterSeconds);
         if (allowed) {
             respond(200, "OK", "{\"success\":true,\"authorized\":true}\n");
+        } else if (retryAfterSeconds > 0) {
+            respond(403, "Forbidden", "{\"success\":false,\"authorized\":false,\"error\":\"denied_recently\",\"retryAfterSeconds\":" +
+                    std::to_string(retryAfterSeconds) + "}\n");
         } else {
             respond(403, "Forbidden", "{\"success\":false,\"authorized\":false,\"error\":\"denied\"}\n");
         }
@@ -792,7 +870,9 @@ bool LoopbackServer::HandleHttpRequest(SOCKET clientSocket, const std::string& r
 
         bool ok = false;
         if (m_webrtcSender) {
+            // Start from what is saved: this process only knows its own stream, and the other helper instance may run it.
             NativeStreamConfig cfg = m_webrtcSender->GetConfig();
+            WebRtcSender::LoadPersistedConfig(cfg);
             const std::string room = JsonLite::ExtractString(reqBody, "roomId");
             const std::string pin = JsonLite::ExtractString(reqBody, "pin");
             if (!url.empty()) cfg.serverUrl = url;
@@ -809,11 +889,14 @@ bool LoopbackServer::HandleHttpRequest(SOCKET clientSocket, const std::string& r
             if (bitrate > 0) cfg.bitrateBps = static_cast<uint32_t>(std::min(std::max(bitrate, 100000), 50000000));
             if (outIdx >= 0) cfg.outputIndex = static_cast<uint32_t>(std::min(outIdx, 31));
             cfg.autoStart = ExtractBoolField(reqBody, "autoStart", true);
+            cfg.senderToken = JsonLite::ExtractString(reqBody, "senderToken");
+            cfg.controlPin = JsonLite::ExtractString(reqBody, "controlPin");
+            cfg.keepScreen = false;
             ok = WebRtcSender::SavePersistedConfig(cfg);
             if (!isPrepareOnly) {
                 // Another helper instance (the console-session service worker) may already own the stream;
                 // it picks the saved config up on its next sync, so that still counts as started.
-                ok = m_webrtcSender->Start(cfg) || m_webrtcSender->IsOwnedByOtherInstance();
+                ok = ok && (m_webrtcSender->Start(cfg) || m_webrtcSender->IsDelegating() || m_webrtcSender->IsOwnedByOtherInstance());
             }
         }
         respond(200, "OK", std::string("{\"success\":") + (ok ? "true" : "false") + "}\n");
@@ -822,13 +905,17 @@ bool LoopbackServer::HandleHttpRequest(SOCKET clientSocket, const std::string& r
 
     // 7. Stop Native Screen Stream
     if (request.method == "POST" && request.path == "/screen/stop") {
+        bool saved = true;
         if (m_webrtcSender) {
             NativeStreamConfig cfg = m_webrtcSender->GetConfig();
+            WebRtcSender::LoadPersistedConfig(cfg);
             cfg.autoStart = false;
-            WebRtcSender::SavePersistedConfig(cfg);
+            cfg.keepScreen = false;
+            saved = WebRtcSender::SavePersistedConfig(cfg);
             m_webrtcSender->Stop();
         }
-        respond(200, "OK", "{\"success\":true}\n");
+        // Without the saved file the other helper instance keeps streaming: say so instead of claiming success.
+        respond(saved ? 200 : 500, saved ? "OK" : "Internal Server Error", std::string("{\"success\":") + (saved ? "true" : "false") + "}\n");
         return false;
     }
 
@@ -836,6 +923,12 @@ bool LoopbackServer::HandleHttpRequest(SOCKET clientSocket, const std::string& r
     if (request.method == "POST" && request.path == "/rdp/disconnect-to-console") {
         std::string transferMessage;
         bool transferred = ServiceHost::RequestRdpTransfer(transferMessage);
+        NativeStreamConfig cfg;
+        if (transferred && WebRtcSender::LoadPersistedConfig(cfg) && cfg.autoStart) {
+            // Connecting with RDP again takes the desktop back; closing that window must not end the stream either.
+            cfg.keepScreen = true;
+            WebRtcSender::SavePersistedConfig(cfg);
+        }
         respond(200, "OK", std::string("{\"success\":") + (transferred ? "true" : "false") +
                            ",\"message\":\"" + JsonLite::EscapeString(transferMessage) + "\"}\n");
         return false;

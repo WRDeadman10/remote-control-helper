@@ -24,7 +24,8 @@ public:
 
     // Encodes a BGRA32 staging texture into Annex-B H.264 NAL units.
     // Returns true if an encoded output packet was produced.
-    bool EncodeFrame(ID3D11DeviceContext* context, ID3D11Texture2D* bgraStagingTex,
+    // rotation: how far the frame must be turned to look like the desktop.
+    bool EncodeFrame(ID3D11DeviceContext* context, ID3D11Texture2D* bgraStagingTex, DXGI_MODE_ROTATION rotation,
                      int64_t timestamp100Ns, std::vector<uint8_t>& outAnnexB);
 
     void ForceKeyFrame();
@@ -40,6 +41,7 @@ private:
     Microsoft::WRL::ComPtr<IMFTransform> m_mft;
     Microsoft::WRL::ComPtr<ICodecAPI> m_codecApi;
     std::vector<uint8_t> m_nv12Buffer;
+    std::vector<uint32_t> m_rotatedFrame;
 
     uint32_t m_width;
     uint32_t m_height;

@@ -40,6 +40,9 @@ Root: HKCU; Subkey: "Software\Classes\lancam-control"; ValueType: string; ValueN
 Root: HKCU; Subkey: "Software\Classes\lancam-control"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\lancam-control\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\remote-control-helper.exe"" ""%1"""; Flags: uninsdeletekey
 
+; Servers the user approved for background streaming (written by the service, see ServiceHost::IsServerApproved)
+Root: HKLM; Subkey: "Software\LanCameraRemoteControl"; Flags: uninsdeletekey dontcreatekey
+
 [Files]
 Source: "{#BuildDir}\remote-control-helper.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "vdd\*"; DestDir: "{app}\vdd"; Flags: ignoreversion recursesubdirs createallsubdirs

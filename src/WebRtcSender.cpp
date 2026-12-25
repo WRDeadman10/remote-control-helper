@@ -9,6 +9,7 @@
 #include <fstream>
 #include <sstream>
 #include <chrono>
+#include <algorithm>
 
 namespace RemoteControl {
 
@@ -79,6 +80,8 @@ WebRtcSender::WebRtcSender(InputInjector& injector, SafetyManager& safetyManager
       m_wsConnected(false),
       m_roomJoined(false),
       m_joinRejected(false),
+      m_evicted(false),
+      m_joinRefusals(0),
       m_running(false),
       m_capturerReady(false),
       m_encoderReady(false),
@@ -117,10 +120,7 @@ bool WebRtcSender::SavePersistedConfig(const NativeStreamConfig& config) {
     // half-written file used to be read as "autoStart missing" which stops the stream.
     const std::wstring finalPath = GetHostConfigPath();
     const std::wstring tempPath = finalPath + L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
-    std::ofstream ofs(tempPath, std::ios::trunc);
-    if (!ofs.is_open()) {
-        return false;
-    }
+    std::ostringstream ofs;
     ofs << "{\n"
         << "  \"serverUrl\": \"" << EscapeJson(config.serverUrl) << "\",\n"
         << "  \"roomId\": \"" << EscapeJson(config.roomId) << "\",\n"
@@ -134,10 +134,12 @@ bool WebRtcSender::SavePersistedConfig(const NativeStreamConfig& config) {
         << "  \"fps\": " << config.fps << ",\n"
         << "  \"bitrateBps\": " << config.bitrateBps << ",\n"
         << "  \"outputIndex\": " << config.outputIndex << ",\n"
+        << "  \"senderToken\": \"" << EscapeJson(config.senderToken) << "\",\n"
+        << "  \"controlPin\": \"" << EscapeJson(config.controlPin) << "\",\n"
+        << "  \"keepScreen\": " << (config.keepScreen ? "true" : "false") << ",\n"
         << "  \"autoStart\": " << (config.autoStart ? "true" : "false") << "\n"
         << "}\n";
-    ofs.close();
-    if (ofs.fail()) {
+    if (!WriteFileFresh(tempPath, ofs.str())) {
         DeleteFileW(tempPath.c_str());
         return false;
     }
@@ -185,7 +187,13 @@ bool WebRtcSender::IsOwnedByOtherInstance() const {
     if (m_running.load()) {
         return false;
     }
-    return GetFileAttributesW(GetOwnershipLockPath().c_str()) != INVALID_FILE_ATTRIBUTES;
+    // Only a file that is open counts: after a power cut it stays on the disk although nobody holds it.
+    HANDLE handle = CreateFileW(GetOwnershipLockPath().c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (handle != INVALID_HANDLE_VALUE) {
+        CloseHandle(handle);
+        return false;
+    }
+    return GetLastError() == ERROR_SHARING_VIOLATION;
 }
 
 void WebRtcSender::SetLastError(const std::string& message) {
@@ -225,6 +233,9 @@ bool WebRtcSender::Start(const NativeStreamConfig& config) {
     std::lock_guard<std::mutex> lifecycleLock(m_lifecycleMutex);
     StopInternal();
 
+    if (m_delegateToService.load()) {
+        return false; // the service worker picks the saved configuration up within a second
+    }
     if (!AcquireOwnership()) {
         SetLastError("Another LAN Camera helper instance already owns the native screen stream.");
         return false;
@@ -239,6 +250,10 @@ bool WebRtcSender::Start(const NativeStreamConfig& config) {
     m_capturerReady.store(false);
     m_encoderReady.store(false);
     m_joinRejected.store(false);
+    m_joinRefusals.store(0);
+    m_refusedForGood.store(false);
+    m_evicted.store(false);
+    SetSenderToken(config.senderToken);
     m_running.store(true);
     m_wsConnected.store(false);
     m_roomJoined.store(false);
@@ -264,9 +279,13 @@ void WebRtcSender::StopInternal() {
     if (m_captureThread.joinable()) {
         m_captureThread.join();
     }
+    // The thread may have been reconnecting at this moment; its new connection would sit in the room without a picture.
+    CloseWebSocket();
+    CloseAllPeers();
 
     m_encoder.Shutdown();
     m_capturer.Shutdown();
+    m_injector.SetTargetDisplayBounds(0, 0, 0, 0);
     m_capturerReady.store(false);
     m_encoderReady.store(false);
     ReleaseOwnership();
@@ -281,7 +300,77 @@ NativeStreamConfig WebRtcSender::GetConfig() const {
     return m_config;
 }
 
+std::string WebRtcSender::GetSenderToken() const {
+    std::lock_guard<std::mutex> lock(m_tokenMutex);
+    return m_senderToken;
+}
+
+void WebRtcSender::SetSenderToken(const std::string& token) {
+    std::lock_guard<std::mutex> lock(m_tokenMutex);
+    m_senderToken = token;
+}
+
+void WebRtcSender::SetDelegateToService(bool isDelegating) {
+    m_delegateToService.store(isDelegating);
+}
+
+// A direct connection that broke while the viewer is still in the room: offer a new one, like the sender page does.
+void WebRtcSender::SchedulePeerRepair(const std::string& viewerId) {
+    static constexpr int MaxAttempts = 3;
+    static constexpr ULONGLONG DelaysMs[MaxAttempts] = { 1000, 5000, 15000 };
+    std::lock_guard<std::mutex> lock(m_repairMutex);
+    PeerRepair& repair = m_peerRepairs[viewerId];
+    if (repair.dueMs != 0 || repair.attempts >= MaxAttempts) {
+        return;
+    }
+    repair.dueMs = GetTickCount64() + DelaysMs[repair.attempts];
+    ++repair.attempts;
+}
+
+void WebRtcSender::RepairFailedPeers() {
+    std::vector<std::string> due;
+    {
+        std::lock_guard<std::mutex> lock(m_repairMutex);
+        for (auto& entry : m_peerRepairs) {
+            if (entry.second.dueMs != 0 && GetTickCount64() >= entry.second.dueMs) {
+                entry.second.dueMs = 0;
+                due.push_back(entry.first);
+            }
+        }
+    }
+    for (const std::string& viewerId : due) {
+        bool isStillInRoom = false;
+        {
+            std::lock_guard<std::mutex> lock(m_peersMutex);
+            isStillInRoom = m_peers.count(viewerId) > 0;
+        }
+        if (isStillInRoom && m_roomJoined.load()) {
+            std::cout << "[WEBRTC] Offering a new connection to a viewer whose connection broke." << std::endl;
+            CreatePeerForViewer(viewerId);
+        }
+    }
+}
+
+void WebRtcSender::ReleaseControllerInput() {
+    ScreenCapturer::SwitchToActiveInputDesktop();
+    m_safetyManager.ReleaseAll();
+}
+
 void WebRtcSender::SyncWithPersistedConfig() {
+    if (m_evicted.exchange(false)) {
+        std::cout << "[WEBRTC] The sender page took the room back; background streaming is off." << std::endl;
+        NativeStreamConfig saved;
+        if (LoadPersistedConfig(saved)) {
+            saved.autoStart = false;
+            if (!SavePersistedConfig(saved)) {
+                SetLastError("Could not switch background streaming off in host-stream.json.");
+                std::cerr << "[WEBRTC] Could not write host-stream.json; background streaming may start again." << std::endl;
+            }
+        }
+        Stop();
+        return;
+    }
+
     NativeStreamConfig persisted;
     if (!LoadPersistedConfig(persisted)) {
         return;
@@ -295,15 +384,28 @@ void WebRtcSender::SyncWithPersistedConfig() {
         return;
     }
 
+    if (m_delegateToService.load()) {
+        if (m_running.load()) {
+            Stop();
+        }
+        return;
+    }
+
     if (m_running.load()) {
         if (!ConfigsEquivalent(persisted, GetConfig())) {
             std::cout << "[WEBRTC] host-stream.json changed; restarting native sender." << std::endl;
-            Start(persisted);
+            Stop();
+            if (!m_serverApproval || m_serverApproval(HttpGuard::CanonicalServerOrigin(persisted.serverUrl))) {
+                Start(persisted);
+            }
         }
         return;
     }
 
     if (IsOwnedByOtherInstance()) {
+        return;
+    }
+    if (m_serverApproval && !m_serverApproval(HttpGuard::CanonicalServerOrigin(persisted.serverUrl))) {
         return;
     }
     std::cout << "[WEBRTC] Starting native sender for room: " << persisted.roomId << std::endl;
@@ -312,6 +414,9 @@ void WebRtcSender::SyncWithPersistedConfig() {
 
 std::string WebRtcSender::GetStatusJson() const {
     NativeStreamConfig cfg = GetConfig();
+    if (!m_running.load()) {
+        LoadPersistedConfig(cfg); // the stream may run in the other helper instance; describe that one, not our defaults
+    }
     size_t peerCount = 0;
     size_t openTracks = 0;
     {
@@ -325,7 +430,7 @@ std::string WebRtcSender::GetStatusJson() const {
     }
     bool delegated = IsOwnedByOtherInstance();
     std::ostringstream oss;
-    oss << "{\"running\":" << ((m_running.load() || delegated) ? "true" : "false")
+    oss << "{\"handover\":true,\"running\":" << ((m_running.load() || delegated) ? "true" : "false")
         << ",\"owner\":\"" << (m_running.load() ? "self" : (delegated ? "other" : "none")) << "\""
         << ",\"wsConnected\":" << (m_wsConnected.load() ? "true" : "false")
         << ",\"roomJoined\":" << (m_roomJoined.load() ? "true" : "false")
@@ -363,25 +468,36 @@ void WebRtcSender::ConnectWebSocket() {
     wsUrl += "/socket.io/?EIO=4&transport=websocket";
 
     std::shared_ptr<rtc::WebSocket> ws = std::make_shared<rtc::WebSocket>();
-    ws->onOpen([this]() {
+    // Events of a connection that was already replaced arrive late; they must not change the state of the new one.
+    const std::weak_ptr<rtc::WebSocket> self = ws;
+    ws->onOpen([this, self]() {
+        if (!IsCurrentWebSocket(self)) {
+            return;
+        }
         std::cout << "[WEBRTC] Socket.IO WebSocket connected." << std::endl;
         m_wsConnected.store(true);
     });
 
-    ws->onClosed([this]() {
+    ws->onClosed([this, self]() {
+        if (!IsCurrentWebSocket(self)) {
+            return;
+        }
         std::cout << "[WEBRTC] Socket.IO WebSocket closed." << std::endl;
         m_wsConnected.store(false);
         m_roomJoined.store(false);
         ResetClipboardLease();
     });
 
-    ws->onError([this](std::string err) {
+    ws->onError([this, self](std::string err) {
+        if (!IsCurrentWebSocket(self)) {
+            return;
+        }
         SetLastError(err);
         std::cerr << "[WEBRTC] Socket.IO WebSocket error: " << err << std::endl;
     });
 
-    ws->onMessage([this](rtc::message_variant data) {
-        if (std::holds_alternative<std::string>(data)) {
+    ws->onMessage([this, self](rtc::message_variant data) {
+        if (IsCurrentWebSocket(self) && std::holds_alternative<std::string>(data)) {
             HandleSocketIoMessage(std::get<std::string>(data));
         }
     });
@@ -398,8 +514,69 @@ void WebRtcSender::ConnectWebSocket() {
     }
 }
 
+bool WebRtcSender::IsCurrentWebSocket(const std::weak_ptr<rtc::WebSocket>& socket) const {
+    const std::shared_ptr<rtc::WebSocket> candidate = socket.lock();
+    return candidate != nullptr && candidate == GetWebSocket();
+}
+
+void WebRtcSender::JoinRoom() {
+    NativeStreamConfig cfg = GetConfig();
+    const std::string token = GetSenderToken();
+    std::ostringstream payload;
+    payload << "{\"roomId\":\"" << EscapeJson(cfg.roomId)
+            << "\",\"role\":\"sender\""
+            << ",\"pin\":\"" << EscapeJson(cfg.pin)
+            << "\",\"displayName\":\"Background screen\"";
+    if (!token.empty()) {
+        // Replaces the sender page (or this helper's own lost connection) at once and keeps the viewers' control session.
+        payload << ",\"reconnect\":true,\"senderToken\":\"" << EscapeJson(token) << "\"";
+    }
+    payload << ",\"mediaMode\":\"webrtc\"}";
+    SendSocketIoEvent("room:join", payload.str(), m_nextAckId.fetch_add(1));
+}
+
+void WebRtcSender::HandleJoinAnswer(const std::string& body) {
+    if (!ExtractJsonBool(body, "success", false)) {
+        const std::string error = ExtractJsonString(body, "error");
+        SetLastError(error);
+        std::cerr << "[WEBRTC] room:join rejected: " << error << std::endl;
+        const std::string code = ExtractJsonString(body, "code");
+        if (code == "SENDER_BUSY") {
+            SetSenderToken(std::string()); // somebody else owns the room by now: wait for a free place instead
+        } else if (code == "INVALID_PIN" || code == "INVALID_ROOM_ID" || code == "MODE_MISMATCH") {
+            // Asking again cannot help, and a wrong PIN locks out everybody behind the same address.
+            m_refusedForGood.store(true);
+        }
+        // The capture loop reconnects after a pause: the previous sender (a browser tab that just left, or the
+        // worker killed during a session switch) may still be registered for a few seconds.
+        m_joinRefusals.fetch_add(1);
+        m_joinRejected.store(true);
+        return;
+    }
+
+    m_joinRefusals.store(0);
+    m_roomJoined.store(true);
+    SetLastError("");
+    SetSenderToken(ExtractJsonString(body, "senderToken"));
+    std::cout << "[WEBRTC] Joined room as native sender." << std::endl;
+
+    NativeStreamConfig cfg = GetConfig();
+    if (ExtractJsonBool(body, "enabled", false) && !ExtractJsonString(body, "sessionPin").empty()) {
+        // Taken over from the sender page: its Control PIN and the viewer that is in control stay as they are.
+        const std::string controllerId = ExtractJsonString(body, "controllerId");
+        m_leaseTracker.OnControlState(!controllerId.empty(), controllerId);
+    } else {
+        // The headless host has no screen to show a random PIN on, so the PIN shown by the sender page is used again.
+        SendSocketIoEvent("control:enable", "{\"roomId\":\"" + EscapeJson(cfg.roomId) + "\",\"enabled\":true,\"sessionPin\":\"" +
+                          EscapeJson(cfg.controlPin.empty() ? cfg.pin : cfg.controlPin) + "\"}");
+    }
+    for (const std::string& viewerId : ExtractJsonStringArray(body, "peerSocketIds")) {
+        CreatePeerForViewer(viewerId);
+    }
+}
+
 void WebRtcSender::HandleSocketIoMessage(const std::string& raw) {
-    if (raw.empty()) {
+    if (raw.empty() || !m_running.load()) {
         return;
     }
 
@@ -423,13 +600,7 @@ void WebRtcSender::HandleSocketIoMessage(const std::string& raw) {
 
     // Socket.IO namespace connect ack -> join room
     if (raw.rfind("40", 0) == 0) {
-        NativeStreamConfig cfg = GetConfig();
-        std::ostringstream payload;
-        payload << "{\"roomId\":\"" << EscapeJson(cfg.roomId)
-                << "\",\"role\":\"sender\""
-                << ",\"pin\":\"" << EscapeJson(cfg.pin)
-                << "\",\"mediaMode\":\"webrtc\"}";
-        SendSocketIoEvent("room:join", payload.str(), m_nextAckId.fetch_add(1));
+        JoinRoom();
         return;
     }
 
@@ -437,28 +608,7 @@ void WebRtcSender::HandleSocketIoMessage(const std::string& raw) {
     if (raw.rfind("43", 0) == 0) {
         size_t bracketPos = raw.find('[');
         if (bracketPos != std::string::npos) {
-            std::string body = raw.substr(bracketPos);
-            bool success = ExtractJsonBool(body, "success", false);
-            if (success) {
-                m_roomJoined.store(true);
-                SetLastError("");
-                std::cout << "[WEBRTC] Joined room as native sender." << std::endl;
-                NativeStreamConfig cfg = GetConfig();
-                // The headless host has no UI to show a random session PIN, so viewers use the room PIN they joined with.
-                SendSocketIoEvent("control:enable", "{\"roomId\":\"" + EscapeJson(cfg.roomId) + "\",\"enabled\":true,\"sessionPin\":\"" +
-                                  EscapeJson(cfg.pin) + "\"}");
-                std::vector<std::string> viewers = ExtractJsonStringArray(body, "peerSocketIds");
-                for (const std::string& vid : viewers) {
-                    CreatePeerForViewer(vid);
-                }
-            } else {
-                std::string error = ExtractJsonString(body, "error");
-                SetLastError(error);
-                std::cerr << "[WEBRTC] room:join rejected: " << error << std::endl;
-                // The capture loop reconnects after a pause: the previous sender (a browser tab that just left, or the
-                // worker killed during a session switch) may still be registered for a few seconds.
-                m_joinRejected.store(true);
-            }
+            HandleJoinAnswer(raw.substr(bracketPos));
         }
         return;
     }
@@ -536,23 +686,36 @@ void WebRtcSender::HandleSocketIoEvent(const std::string& eventName, const std::
                 session->pc->addRemoteCandidate(rtc::Candidate(candidate, sdpMid));
             } catch (...) {}
         }
+    } else if (eventName == "sender:evicted") {
+        // Only the holder of the sender token can do this: the page on this PC streams again. The main loop stops this
+        // sender; stopping here would wait for the very thread that delivers this event.
+        m_evicted.store(true);
     } else if (eventName == "control:input") {
-        DispatchControlMessage(jsonPayload);
+        if (!ExtractJsonBool(jsonPayload, "injected", false)) { // true: the server drives a helper on this PC itself
+            DispatchControlMessage(jsonPayload);
+        }
+    } else if (eventName == "control:controller-disconnected") {
+        ReleaseControllerInput(); // the lease waits for the controller to come back, its key-up events do not
     } else if (eventName == "control:controller-joined") {
         // Clipboard sync follows the control lease (docs/architecture.md 26.5): only the active controller may use it.
         const std::string controllerId = ExtractJsonString(jsonPayload, "controllerId");
         if (!controllerId.empty()) {
+            if (!m_leaseTracker.IsActiveController(controllerId)) {
+                ReleaseControllerInput();
+            }
             m_leaseTracker.OnControllerJoined(controllerId);
             ApplyClipboardLease();
         }
     } else if (eventName == "control:controller-left") {
         m_leaseTracker.OnControllerLeft(ExtractJsonString(jsonPayload, "controllerId"));
+        ReleaseControllerInput();
         ApplyClipboardLease();
     } else if (eventName == "control:state") {
         bool enabled = true;
         bool hasController = false;
         if (TryReadJsonBool(jsonPayload, "enabled", enabled) && !enabled) {
             m_leaseTracker.OnControlState(false, std::string()); // control switched off: the lease is gone
+            ReleaseControllerInput();
             ApplyClipboardLease();
         } else if (TryReadJsonBool(jsonPayload, "hasController", hasController)) {
             m_leaseTracker.OnControlState(hasController, ExtractJsonString(jsonPayload, "controllerId"));
@@ -645,6 +808,27 @@ void WebRtcSender::CreatePeerForViewer(const std::string& viewerId) {
             m_encoder.ForceKeyFrame();
         }
     });
+    session->videoTrack->onClosed([weakSession]() {
+        if (auto s = weakSession.lock()) {
+            s->trackOpen = false;
+        }
+    });
+
+    session->pc->onStateChange([this, viewerId, weakSession](rtc::PeerConnection::State state) {
+        const std::shared_ptr<PeerSession> s = weakSession.lock();
+        if (!s) {
+            return;
+        }
+        if (state == rtc::PeerConnection::State::Connected) {
+            std::lock_guard<std::mutex> lock(m_repairMutex);
+            m_peerRepairs.erase(viewerId);
+        } else if (state == rtc::PeerConnection::State::Failed) {
+            if (m_leaseTracker.IsActiveController(viewerId)) {
+                ReleaseControllerInput();
+            }
+            SchedulePeerRepair(viewerId);
+        }
+    });
 
     session->controlDc = session->pc->createDataChannel("lancam-control");
     if (m_clipboard != nullptr) {
@@ -680,6 +864,9 @@ void WebRtcSender::RemovePeer(const std::string& viewerId) {
         }
     }
     ReleaseClipboardSession(removed);
+    if (removed && m_leaseTracker.IsActiveController(viewerId)) {
+        ReleaseControllerInput(); // its connection is gone, so its key-up events will never arrive
+    }
     if (removed && removed->pc) {
         try {
             removed->pc->close();
@@ -718,11 +905,18 @@ void WebRtcSender::CaptureAndStreamLoop() {
     while (m_running.load()) {
         auto frameStart = std::chrono::steady_clock::now();
 
+        if (m_evicted.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100)); // the main loop is about to stop this sender
+            continue;
+        }
+
         if (m_joinRejected.exchange(false)) {
-            // Drop the rejected connection, wait for the old sender to disappear, then join again.
+            // Drop the rejected connection, wait for the old sender to disappear, then join again. A room that stays
+            // taken is asked less and less often (3 s, then up to 15 s).
             CloseAllPeers();
             CloseWebSocket();
-            for (int waited = 0; waited < 30 && m_running.load(); ++waited) {
+            const int pauses = m_refusedForGood.exchange(false) ? 6000 : std::min(30 * std::max(1, m_joinRefusals.load()), 150);
+            for (int waited = 0; waited < pauses && m_running.load(); ++waited) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }
             if (m_running.load()) {
@@ -730,6 +924,8 @@ void WebRtcSender::CaptureAndStreamLoop() {
             }
             continue;
         }
+
+        RepairFailedPeers();
 
         if (!m_wsConnected.load()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1000));
@@ -745,6 +941,9 @@ void WebRtcSender::CaptureAndStreamLoop() {
             if (m_capturer.Initialize(cfg.outputIndex)) {
                 capturerReady = true;
                 m_capturerReady.store(true);
+                // Clicks belong on the monitor that viewers see, which is not always the primary one.
+                const RECT bounds = m_capturer.GetDesktopBounds();
+                m_injector.SetTargetDisplayBounds(bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top);
             } else {
                 std::this_thread::sleep_for(std::chrono::milliseconds(500));
                 continue;
@@ -771,6 +970,7 @@ void WebRtcSender::CaptureAndStreamLoop() {
             m_capturerReady.store(false);
             m_encoderReady.store(false);
             m_encoder.Shutdown();
+            lastTex.Reset(); // belongs to the old graphics device; the next encoder must not read it
             m_capturer.Shutdown();
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
             continue;
@@ -798,7 +998,7 @@ void WebRtcSender::CaptureAndStreamLoop() {
                 int64_t elapsedUs = nowUs - startUs;
                 int64_t ts100Ns = elapsedUs * 10;
 
-                if (m_encoder.EncodeFrame(m_capturer.GetContext(), lastTex.Get(), ts100Ns, annexB)) {
+                if (m_encoder.EncodeFrame(m_capturer.GetContext(), lastTex.Get(), m_capturer.GetRotation(), ts100Ns, annexB)) {
                     double seconds = static_cast<double>(elapsedUs) / 1000000.0;
                     std::lock_guard<std::mutex> lock(m_peersMutex);
                     for (auto& kv : m_peers) {
@@ -884,13 +1084,17 @@ void WebRtcSender::DispatchControlMessage(const std::string& jsonMsg) {
 }
 
 void WebRtcSender::HandleControlChannelMessage(const std::shared_ptr<PeerSession>& session, const std::string& jsonMsg) {
+    // Every viewer has this channel, but only the one holding the control lease may use this PC. The server cannot check
+    // it: these messages never pass through it. Without this rule anybody in the room could type here.
+    if (!session || !m_leaseTracker.IsActiveController(session->peerId)) {
+        return;
+    }
     if (!IsClipboardControlType(ExtractJsonString(jsonMsg, "type"))) {
         DispatchControlMessage(jsonMsg);
         return;
     }
-    // Path B lease rule (docs/architecture.md 26.5): a clipboard or clipboard_subscribe message is honoured only when this
-    // viewer is the active controller, otherwise it is dropped silently. The service attaches to the input desktop itself.
-    if (m_clipboard == nullptr || !session || !m_leaseTracker.IsActiveController(session->peerId)) {
+    // The service attaches to the input desktop itself.
+    if (m_clipboard == nullptr) {
         return;
     }
     const uint64_t clipboardId = session->clipboardId.load();
@@ -921,6 +1125,9 @@ void WebRtcSender::ApplyClipboardLease() {
 }
 
 void WebRtcSender::ResetClipboardLease() {
+    if (!m_leaseTracker.ActiveController().empty()) {
+        ReleaseControllerInput();
+    }
     m_leaseTracker.Reset();
     ApplyClipboardLease();
 }

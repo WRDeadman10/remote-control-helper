@@ -12,9 +12,20 @@ SafetyManager::~SafetyManager() {
     ReleaseAll();
 }
 
-void SafetyManager::RegisterKeyDown(WORD vk) {
+void SafetyManager::RegisterKeyDown(WORD vk, WORD scanCode, DWORD flags) {
     std::lock_guard<std::mutex> lock(m_mutex);
-    m_heldKeys.insert(vk);
+    m_heldKeys[vk] = { scanCode, flags };
+    m_lastPressMs[vk] = GetTickCount64();
+}
+
+bool SafetyManager::WasPressedByUs(WORD vk) const {
+    static constexpr ULONGLONG RecentPressMs = 500;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_heldKeys.count(vk) > 0) {
+        return true;
+    }
+    auto it = m_lastPressMs.find(vk);
+    return it != m_lastPressMs.end() && GetTickCount64() - it->second < RecentPressMs;
 }
 
 void SafetyManager::RegisterKeyUp(WORD vk) {
@@ -51,16 +62,21 @@ void SafetyManager::ReleaseAll() {
         } else if (button == 3) { // Middle
             input.mi.dwFlags = MOUSEEVENTF_MIDDLEUP;
             inputs.push_back(input);
+        } else if (button == 4 || button == 5) { // Back / Forward
+            input.mi.dwFlags = MOUSEEVENTF_XUP;
+            input.mi.mouseData = button == 4 ? XBUTTON1 : XBUTTON2;
+            inputs.push_back(input);
         }
     }
     m_heldMouseButtons.clear();
 
     // Release all held keyboard keys
-    for (WORD vk : m_heldKeys) {
+    for (const auto& held : m_heldKeys) {
         INPUT input = {};
         input.type = INPUT_KEYBOARD;
-        input.ki.wVk = vk;
-        input.ki.dwFlags = KEYEVENTF_KEYUP;
+        input.ki.wVk = held.first;
+        input.ki.wScan = held.second.scanCode;
+        input.ki.dwFlags = held.second.flags | KEYEVENTF_KEYUP;
         inputs.push_back(input);
     }
     m_heldKeys.clear();

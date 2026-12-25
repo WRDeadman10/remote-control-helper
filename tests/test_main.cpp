@@ -43,6 +43,8 @@ int main() {
     assert(RemoteControl::InputValidator::ClampWheelDelta(-120) == -120);
     assert(RemoteControl::InputValidator::ClampWheelDelta(5000) == 1200);
     assert(RemoteControl::InputValidator::ClampWheelDelta(-5000) == -1200);
+    Check(RemoteControl::InputValidator::DomWheelToWindows(100) == -100, "wheel towards the user scrolls down");
+    Check(RemoteControl::InputValidator::DomWheelToWindows(-5000) == 1200, "wheel away from the user scrolls up, clamped");
     std::cout << "  ✔ Mouse wheel clamping passed." << std::endl;
 
     // Test 4: Keycode mapping
@@ -73,6 +75,13 @@ int main() {
 
     auto mapInvalid = RemoteControl::KeycodeMapper::MapDomCodeToVirtualKey("NonExistentKey");
     assert(mapInvalid.isValid == false);
+    Check(RemoteControl::MapDomCodeToLayoutScanCode("KeyY") == 0x15 && RemoteControl::MapDomCodeToLayoutScanCode("KeyZ") == 0x2C,
+          "letters are sent by position, so the layout of this PC decides");
+    Check(RemoteControl::MapDomCodeToLayoutScanCode("ArrowUp") == 0 && RemoteControl::MapDomCodeToLayoutScanCode("ControlRight") == 0,
+          "other keys keep their virtual key");
+    for (const char* code : { "KeyA", "KeyZ", "Digit0", "Quote", "IntlBackslash", "IntlRo", "IntlYen" }) {
+        Check(RemoteControl::KeycodeMapper::MapDomCodeToVirtualKey(code).isValid, "every positional key also has a virtual key");
+    }
     std::cout << "  ✔ Keycode mapping passed." << std::endl;
 
     // Test 5: Safety Manager held state & release
@@ -94,6 +103,13 @@ int main() {
         safety.ReleaseAll();
         assert(safety.GetHeldKeyCount() == 0);
         assert(safety.GetHeldButtonCount() == 0);
+
+        safety.RegisterKeyDown(VK_ESCAPE);
+        safety.RegisterKeyUp(VK_ESCAPE);
+        Check(safety.WasPressedByUs(VK_ESCAPE), "a key just sent by the controller is not a key press at this PC");
+        Check(!safety.WasPressedByUs(VK_PAUSE), "a key nobody sent is");
+        RemoteControl::InputInjector guarded(safety);
+        Check(guarded.InjectKeyTap("Pause") && safety.GetHeldKeyCount() == 0, "a viewer cannot press the emergency stop key");
 
         // Emergency stop
         safety.TriggerEmergencyStop();
@@ -141,6 +157,14 @@ int main() {
         Check(RemoteControl::HostStreamConfigsEquivalent(cfg, changed), "identical configs are equivalent");
         changed.autoStart = false;
         Check(RemoteControl::HostStreamConfigsEquivalent(cfg, changed), "autoStart alone does not force a restart");
+        changed.senderToken = "token";
+        changed.controlPin = "123456";
+        changed.keepScreen = true;
+        Check(RemoteControl::HostStreamConfigsEquivalent(cfg, changed), "hand-over fields do not restart a running stream");
+        RemoteControl::NativeStreamConfig handedOver;
+        Check(RemoteControl::ParseHostStreamConfig("{\"serverUrl\":\"http://a\",\"roomId\":\"r\",\"senderToken\":\"t-1\",\"controlPin\":\"482913\",\"keepScreen\":true}", handedOver), "hand-over config parses");
+        Check(handedOver.senderToken == "t-1" && handedOver.controlPin == "482913" && handedOver.keepScreen, "hand-over fields parsed");
+        Check(!cfg.keepScreen && cfg.controlPin.empty(), "older files keep the old behaviour");
         changed.roomId = "room-2";
         Check(!RemoteControl::HostStreamConfigsEquivalent(cfg, changed), "room change forces a restart");
 

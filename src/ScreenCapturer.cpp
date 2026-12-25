@@ -14,14 +14,35 @@ ScreenCapturer::~ScreenCapturer() {
     Shutdown();
 }
 
+static std::wstring GetDesktopName(HDESK desktop) {
+    wchar_t name[256] = {0};
+    DWORD needed = 0;
+    return GetUserObjectInformationW(desktop, UOI_NAME, name, sizeof(name), &needed) ? std::wstring(name) : std::wstring();
+}
+
+// Runs for every input event. A desktop handle cannot be closed while a thread uses it, so the thread keeps the one it
+// opened until it moves to another desktop; opening one per call leaked hundreds of thousands per hour.
 bool ScreenCapturer::SwitchToActiveInputDesktop() {
-    HDESK hInputDesk = OpenInputDesktop(0, FALSE, GENERIC_ALL);
-    if (!hInputDesk) {
+    thread_local HDESK ownDesktop = nullptr;
+
+    HDESK inputDesktop = OpenInputDesktop(0, FALSE, GENERIC_ALL);
+    if (!inputDesktop) {
         return false;
     }
-    BOOL ok = SetThreadDesktop(hInputDesk);
-    CloseHandle(hInputDesk);
-    return ok != FALSE;
+    const std::wstring inputName = GetDesktopName(inputDesktop);
+    if (!inputName.empty() && inputName == GetDesktopName(GetThreadDesktop(GetCurrentThreadId()))) {
+        CloseDesktop(inputDesktop);
+        return true;
+    }
+    if (!SetThreadDesktop(inputDesktop)) {
+        CloseDesktop(inputDesktop);
+        return false;
+    }
+    if (ownDesktop) {
+        CloseDesktop(ownDesktop);
+    }
+    ownDesktop = inputDesktop;
+    return true;
 }
 
 bool ScreenCapturer::Initialize(uint32_t outputIndex) {
@@ -54,7 +75,10 @@ bool ScreenCapturer::Initialize(uint32_t outputIndex) {
                     firstAdapter = adapter;
                     firstOutput = output;
                 }
-                if (seenOutputs == outputIndex && !chosenOutput) {
+                // 0 means the primary monitor, the one at the origin of the desktop; adapters list it at any position.
+                const RECT& area = outputDesc.DesktopCoordinates;
+                const bool isPrimary = area.left == 0 && area.top == 0;
+                if ((outputIndex == 0 ? isPrimary : seenOutputs == outputIndex) && !chosenOutput) {
                     chosenAdapter = adapter;
                     chosenOutput = output;
                 }
@@ -75,6 +99,11 @@ bool ScreenCapturer::Initialize(uint32_t outputIndex) {
     if (!chosenOutput) {
         ReportInitFailure(DXGI_ERROR_NOT_FOUND, "No display output is attached to the desktop of this session");
         return false;
+    }
+
+    DXGI_OUTPUT_DESC chosenDesc = {};
+    if (SUCCEEDED(chosenOutput->GetDesc(&chosenDesc))) {
+        m_desktopBounds = chosenDesc.DesktopCoordinates;
     }
 
     D3D_FEATURE_LEVEL featureLevels[] = {
@@ -132,12 +161,16 @@ bool ScreenCapturer::InitDuplication(IDXGIOutput* output) {
 
     DXGI_OUTDUPL_DESC duplDesc = {};
     m_duplication->GetDesc(&duplDesc);
-    m_width = duplDesc.ModeDesc.Width;
-    m_height = duplDesc.ModeDesc.Height;
+    const LONG desktopWidth = m_desktopBounds.right - m_desktopBounds.left;
+    const LONG desktopHeight = m_desktopBounds.bottom - m_desktopBounds.top;
+    m_rotation = duplDesc.Rotation;
+    const bool isSideways = m_rotation == DXGI_MODE_ROTATION_ROTATE90 || m_rotation == DXGI_MODE_ROTATION_ROTATE270;
+    m_width = desktopWidth > 0 ? static_cast<uint32_t>(desktopWidth) : duplDesc.ModeDesc.Width;
+    m_height = desktopHeight > 0 ? static_cast<uint32_t>(desktopHeight) : duplDesc.ModeDesc.Height;
 
     D3D11_TEXTURE2D_DESC texDesc = {};
-    texDesc.Width = m_width;
-    texDesc.Height = m_height;
+    texDesc.Width = isSideways ? m_height : m_width;
+    texDesc.Height = isSideways ? m_width : m_height;
     texDesc.MipLevels = 1;
     texDesc.ArraySize = 1;
     texDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -196,6 +229,21 @@ bool ScreenCapturer::CaptureFrame(uint32_t timeoutMs, Microsoft::WRL::ComPtr<ID3
     Microsoft::WRL::ComPtr<ID3D11Texture2D> gpuTex;
     hr = desktopResource.As(&gpuTex);
     if (SUCCEEDED(hr) && gpuTex) {
+        D3D11_TEXTURE2D_DESC frameDesc = {};
+        D3D11_TEXTURE2D_DESC copyDesc = {};
+        gpuTex->GetDesc(&frameDesc);
+        m_frameCopy->GetDesc(&copyDesc);
+        if (frameDesc.Width != copyDesc.Width || frameDesc.Height != copyDesc.Height) {
+            // CopyResource silently copies nothing between different sizes: a black picture. Use the size that is delivered.
+            copyDesc.Width = frameDesc.Width;
+            copyDesc.Height = frameDesc.Height;
+            m_frameCopy.Reset();
+            if (FAILED(m_device->CreateTexture2D(&copyDesc, nullptr, &m_frameCopy))) {
+                m_duplication->ReleaseFrame();
+                outReinitRequired = true;
+                return false;
+            }
+        }
         m_context->CopyResource(m_frameCopy.Get(), gpuTex.Get());
         outTexture = m_frameCopy;
     }

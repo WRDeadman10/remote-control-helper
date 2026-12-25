@@ -38,6 +38,35 @@ BOOL WINAPI ConsoleCtrlHandler(DWORD ctrlType) {
     }
 }
 
+// Emergency stop: Pause/Break, or Ctrl+Alt+Shift+Esc, pressed by the person at this PC. A hook sees every key press (Pause
+// can be shorter than any polling interval) and tells real ones from those a remote controller sends.
+static LRESULT CALLBACK EmergencyKeyHook(int code, WPARAM wParam, LPARAM lParam) {
+    if (code == HC_ACTION && (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN)) {
+        const auto* key = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
+        const bool isInjected = (key->flags & LLKHF_INJECTED) != 0;
+        const auto isDown = [](int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; };
+        const bool isCombo = key->vkCode == VK_ESCAPE && isDown(VK_CONTROL) && isDown(VK_MENU) && isDown(VK_SHIFT);
+        if (!isInjected && (key->vkCode == VK_PAUSE || isCombo) && g_safetyManagerPtr && !g_safetyManagerPtr->IsEmergencyStopped()) {
+            g_safetyManagerPtr->TriggerEmergencyStop();
+        }
+    }
+    return CallNextHookEx(nullptr, code, wParam, lParam);
+}
+
+static void RunEmergencyKeyHook(std::atomic<DWORD>& threadId) {
+    threadId.store(GetCurrentThreadId());
+    HHOOK hook = SetWindowsHookExW(WH_KEYBOARD_LL, EmergencyKeyHook, GetModuleHandleW(nullptr), 0);
+    if (!hook) {
+        std::cerr << "[MAIN] Keyboard hook unavailable (" << GetLastError() << "); the emergency stop is polled." << std::endl;
+        return;
+    }
+    MSG message;
+    while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+        DispatchMessageW(&message);
+    }
+    UnhookWindowsHookEx(hook);
+}
+
 static std::string GenerateRandomToken(size_t length = 32) {
     static const char alphabet[] = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
     std::random_device rd;
@@ -82,6 +111,9 @@ static bool HasArgument(int argc, char* argv[], const char* name) {
 }
 
 int main(int argc, char* argv[]) {
+    // Before anything asks for a screen size: otherwise Windows reports scaled sizes and clicks miss on mixed-DPI desktops.
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
     // Single instance mutex per role and session. The console-session service worker (--worker) must not be blocked
     // by the interactive helper that the browser launches in the same session, otherwise the service relaunches it
     // forever and nothing ever streams after "Disconnect RDP (Keep Screen)".
@@ -94,6 +126,13 @@ int main(int argc, char* argv[]) {
     HANDLE hMutex = CreateMutexW(NULL, TRUE, mutexName.c_str());
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         std::cout << "[MAIN] Helper is already running in background. Exiting duplicate instance." << std::endl;
+        if (argc > 1 && std::string(argv[1]).rfind("lancam-control://", 0) == 0) {
+            HANDLE askAgain = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"Local\\LanCameraRemoteControlHelper_AskAgain");
+            if (askAgain) {
+                SetEvent(askAgain);
+                CloseHandle(askAgain);
+            }
+        }
         CloseHandle(hMutex);
         return 0;
     }
@@ -210,6 +249,9 @@ int main(int argc, char* argv[]) {
     RemoteControl::LoopbackServer server(port, token, requireAuth, injector, safetyManager);
     webrtcSender.SetClipboardService(&clipboardService);
     server.SetWebRtcSender(&webrtcSender);
+    if (isWorker && !RemoteControl::IsDataDirectoryOverridden()) {
+        webrtcSender.SetServerApproval(RemoteControl::ServiceHost::IsServerApproved);
+    }
     server.SetClipboardService(&clipboardService);
     for (const std::string& origin : preAllowedOrigins) {
         server.AllowOrigin(origin);
@@ -227,12 +269,20 @@ int main(int argc, char* argv[]) {
     std::cout << "   Emergency Stop: Press Pause/Break or Ctrl+Alt+Shift+Esc" << std::endl;
     std::cout << "==========================================================" << std::endl;
 
-    if (!server.Start()) {
+    // The SYSTEM worker only streams. Input and requests from this PC go to the helper of the signed-in user (ServiceHost).
+    const bool hasLocalServer = !isWorker;
+    if (hasLocalServer && !server.Start()) {
         std::cerr << "[MAIN] Failed to start loopback server. Exiting." << std::endl;
         WSACleanup();
         return 1;
     }
-    std::cout << "[MAIN] Active Loopback Port: " << server.GetPort() << std::endl;
+    if (hasLocalServer) {
+        std::cout << "[MAIN] Active Loopback Port: " << server.GetPort() << std::endl;
+    }
+    HANDLE askAgainEvent = hasLocalServer ? CreateEventW(nullptr, FALSE, FALSE, L"Local\\LanCameraRemoteControlHelper_AskAgain") : nullptr;
+    std::atomic<DWORD> hookThreadId(0);
+    std::thread hookThread(RunEmergencyKeyHook, std::ref(hookThreadId));
+    int serviceCheckCountdown = 0;
 
     // Background loop monitoring emergency stop hotkeys and keeping the native screen sender in step with
     // %ProgramData%\\LanCamera\\host-stream.json (autoStart is written by /screen/prepare before the RDP session moves).
@@ -242,14 +292,24 @@ int main(int argc, char* argv[]) {
 
         if (--syncCountdown <= 0) {
             syncCountdown = 20;
+            if (!isWorker && !RemoteControl::IsDataDirectoryOverridden() && --serviceCheckCountdown <= 0) {
+                serviceCheckCountdown = 5;
+                webrtcSender.SetDelegateToService(RemoteControl::ServiceHost::IsServiceRunning());
+            }
             webrtcSender.SyncWithPersistedConfig();
         }
+        if (askAgainEvent && WaitForSingleObject(askAgainEvent, 0) == WAIT_OBJECT_0) {
+            server.ForgetRefusals();
+        }
 
-        // Check for physical emergency stop keys:
+        // The hook only sees the normal desktop; on the lock screen and UAC prompts the keys are polled:
         // 1. VK_PAUSE key (Pause/Break key)
         // 2. Ctrl + Alt + Shift + Escape combination
+        // Keys pressed by a remote controller do not count.
+        RemoteControl::ScreenCapturer::SwitchToActiveInputDesktop();
         bool pausePressed = (GetAsyncKeyState(VK_PAUSE) & 0x8000) != 0;
-        bool comboPressed = ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) &&
+        bool comboPressed = !safetyManager.WasPressedByUs(VK_ESCAPE) &&
+                            ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) &&
                             ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0) &&
                             ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0) &&
                             ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0);
@@ -262,6 +322,13 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    PostThreadMessageW(hookThreadId.load(), WM_QUIT, 0, 0);
+    if (hookThread.joinable()) {
+        hookThread.join();
+    }
+    if (askAgainEvent) {
+        CloseHandle(askAgainEvent);
+    }
     webrtcSender.Stop();
     server.Stop();
     clipboardService.Stop();

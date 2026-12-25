@@ -8,6 +8,7 @@
 #include <atomic>
 #include <thread>
 #include <memory>
+#include <functional>
 #include "ClipboardSync.h"
 #include "HostStreamConfig.h"
 #include "ScreenCapturer.h"
@@ -30,6 +31,13 @@ public:
 
     // Clipboard sync over the viewers' control DataChannel (docs/architecture.md section 26, path B). Call before Start().
     void SetClipboardService(ClipboardService* clipboardService);
+
+    // The interactive helper leaves streaming to the SYSTEM worker while the service runs: only that one can still show the
+    // lock screen and UAC prompts.
+    void SetDelegateToService(bool isDelegating);
+    // Asked before a saved stream is started, with the server's origin. Returns false while the answer is "no" or not known.
+    void SetServerApproval(std::function<bool(const std::string&)> approval) { m_serverApproval = std::move(approval); }
+    bool IsDelegating() const { return m_delegateToService.load(); }
 
     // True when this instance is not streaming but another helper instance holds the stream ownership lock.
     bool IsOwnedByOtherInstance() const;
@@ -72,6 +80,15 @@ private:
     std::string GetLastErrorText() const;
 
     void ConnectWebSocket();
+    bool IsCurrentWebSocket(const std::weak_ptr<rtc::WebSocket>& socket) const;
+    void JoinRoom();
+    void HandleJoinAnswer(const std::string& body);
+    std::string GetSenderToken() const;
+    void SetSenderToken(const std::string& token);
+    // The viewer that may use mouse and keyboard changed: nothing it held down may stay pressed.
+    void ReleaseControllerInput();
+    void SchedulePeerRepair(const std::string& viewerId);
+    void RepairFailedPeers();
     void HandleSocketIoMessage(const std::string& raw);
     void HandleSocketIoEvent(const std::string& eventName, const std::string& jsonPayload);
     void SendSocketIoEvent(const std::string& eventName, const std::string& jsonPayload, int ackId = -1);
@@ -110,12 +127,23 @@ private:
     std::atomic<bool> m_wsConnected;
     std::atomic<bool> m_roomJoined;
     std::atomic<bool> m_joinRejected;
+    std::atomic<bool> m_evicted;            // the sender page took the room back: stop for good, do not rejoin
+    std::atomic<int> m_joinRefusals;
+    std::atomic<bool> m_refusedForGood{false};
+    std::function<bool(const std::string&)> m_serverApproval;
     std::atomic<bool> m_running;
     std::atomic<bool> m_capturerReady;
     std::atomic<bool> m_encoderReady;
     std::atomic<uint64_t> m_framesSent;
     std::atomic<int> m_nextAckId;
 
+    struct PeerRepair {
+        int attempts = 0;
+        ULONGLONG dueMs = 0; // 0: nothing scheduled
+    };
+    std::atomic<bool> m_delegateToService{false};
+    std::map<std::string, PeerRepair> m_peerRepairs;
+    std::mutex m_repairMutex;
     std::map<std::string, std::shared_ptr<PeerSession>> m_peers;
     std::mutex m_peersMutex;
 
@@ -127,6 +155,8 @@ private:
     std::thread m_captureThread;
     std::string m_lastError;
     mutable std::mutex m_errorMutex;
+    std::string m_senderToken;
+    mutable std::mutex m_tokenMutex;
 };
 
 } // namespace RemoteControl

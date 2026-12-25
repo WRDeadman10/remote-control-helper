@@ -26,6 +26,11 @@ public:
                button == "mouse4" || button == "mouse5";
     }
 
+    // Browsers count wheel movement towards the user as positive, Windows counts it as negative.
+    static int DomWheelToWindows(int deltaY) {
+        return -ClampWheelDelta(deltaY);
+    }
+
     static int ClampWheelDelta(int delta) {
         const int maxDelta = 1200;
         if (delta > maxDelta) {

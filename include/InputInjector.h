@@ -1,6 +1,7 @@
 #pragma once
 
 #include <windows.h>
+#include <mutex>
 #include <string>
 #include "SafetyManager.h"
 #include "KeycodeMapper.h"
@@ -12,6 +13,7 @@ public:
     explicit InputInjector(SafetyManager& safetyManager);
     ~InputInjector();
 
+    // The monitor that 0..1 coordinates refer to, in physical pixels. Zero size: the primary monitor.
     void SetTargetDisplayBounds(int left, int top, int width, int height);
 
     bool InjectMouseMove(float normX, float normY);
@@ -27,6 +29,7 @@ public:
 
 private:
     SafetyManager& m_safetyManager;
+    std::mutex m_boundsMutex;
     bool m_hasCustomBounds;
     int m_targetLeft;
     int m_targetTop;
@@ -34,7 +37,7 @@ private:
     int m_targetHeight;
 
     bool SendMouseInput(DWORD flags, LONG dx, LONG dy, DWORD mouseData);
-    bool SendKeyboardInput(WORD vk, bool isExtended, bool isKeyUp);
+    bool SendKey(const std::string& domCode, bool isKeyUp);
 };
 
 } // namespace RemoteControl

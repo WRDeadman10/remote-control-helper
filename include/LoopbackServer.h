@@ -38,6 +38,9 @@ public:
     // page, which makes the helper show a confirmation dialog.
     void AllowOrigin(const std::string& origin);
 
+    // The user started the helper again on purpose: sites refused earlier may ask once more.
+    void ForgetRefusals();
+
 private:
     enum class OriginVerdict { NoOrigin, Authorized, Unauthorized, Malformed };
 
@@ -80,7 +83,8 @@ private:
 
     OriginVerdict EvaluateOrigin(const HttpGuard::HttpRequest& request, std::string& normalizedOrigin);
     bool IsOriginAuthorized(const std::string& normalizedOrigin);
-    bool RequestOriginConsent(const std::string& normalizedOrigin);
+    // retryAfterSeconds > 0: refused a short while ago, so no dialog was shown.
+    bool RequestOriginConsent(const std::string& normalizedOrigin, int& retryAfterSeconds);
     void LoadAllowedOrigins();
     void PersistAllowedOrigin(const std::string& normalizedOrigin);
 

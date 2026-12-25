@@ -188,7 +188,31 @@ void H264Encoder::BgraToNv12(const uint8_t* bgra, int bgraStride,
     }
 }
 
-bool H264Encoder::EncodeFrame(ID3D11DeviceContext* context, ID3D11Texture2D* bgraStagingTex,
+// Turns a frame of a rotated monitor clockwise by the given angle.
+static void RotateBgra(const uint8_t* src, uint32_t srcStride, uint32_t srcW, uint32_t srcH, DXGI_MODE_ROTATION rotation,
+                       std::vector<uint32_t>& dst, uint32_t& dstW, uint32_t& dstH) {
+    const bool isSideways = rotation == DXGI_MODE_ROTATION_ROTATE90 || rotation == DXGI_MODE_ROTATION_ROTATE270;
+    dstW = isSideways ? srcH : srcW;
+    dstH = isSideways ? srcW : srcH;
+    dst.resize(static_cast<size_t>(dstW) * dstH);
+    for (uint32_t y = 0; y < srcH; ++y) {
+        const uint32_t* row = reinterpret_cast<const uint32_t*>(src + static_cast<size_t>(y) * srcStride);
+        for (uint32_t x = 0; x < srcW; ++x) {
+            uint32_t outX = srcW - 1 - x; // 180 degrees
+            uint32_t outY = srcH - 1 - y;
+            if (rotation == DXGI_MODE_ROTATION_ROTATE90) {
+                outX = srcH - 1 - y;
+                outY = x;
+            } else if (rotation == DXGI_MODE_ROTATION_ROTATE270) {
+                outX = y;
+                outY = srcW - 1 - x;
+            }
+            dst[static_cast<size_t>(outY) * dstW + outX] = row[x];
+        }
+    }
+}
+
+bool H264Encoder::EncodeFrame(ID3D11DeviceContext* context, ID3D11Texture2D* bgraStagingTex, DXGI_MODE_ROTATION rotation,
                               int64_t timestamp100Ns, std::vector<uint8_t>& outAnnexB) {
     outAnnexB.clear();
     if (!m_mft || !context || !bgraStagingTex) {
@@ -204,8 +228,17 @@ bool H264Encoder::EncodeFrame(ID3D11DeviceContext* context, ID3D11Texture2D* bgr
         return false;
     }
 
-    BgraToNv12(static_cast<const uint8_t*>(mapped.pData), static_cast<int>(mapped.RowPitch),
-               desc.Width, desc.Height, m_nv12Buffer.data(), m_width, m_height);
+    if (rotation == DXGI_MODE_ROTATION_UNSPECIFIED || rotation == DXGI_MODE_ROTATION_IDENTITY) {
+        BgraToNv12(static_cast<const uint8_t*>(mapped.pData), static_cast<int>(mapped.RowPitch),
+                   desc.Width, desc.Height, m_nv12Buffer.data(), m_width, m_height);
+    } else {
+        uint32_t rotatedW = 0;
+        uint32_t rotatedH = 0;
+        RotateBgra(static_cast<const uint8_t*>(mapped.pData), mapped.RowPitch, desc.Width, desc.Height, rotation,
+                   m_rotatedFrame, rotatedW, rotatedH);
+        BgraToNv12(reinterpret_cast<const uint8_t*>(m_rotatedFrame.data()), static_cast<int>(rotatedW * 4),
+                   rotatedW, rotatedH, m_nv12Buffer.data(), m_width, m_height);
+    }
     context->Unmap(bgraStagingTex, 0);
 
     if (m_forceKeyFrameNext && m_codecApi) {

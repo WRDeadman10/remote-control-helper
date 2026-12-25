@@ -112,6 +112,7 @@ target_link_libraries(remote-control-helper PRIVATE
     mfuuid
     mf
     wtsapi32
+    iphlpapi
     userenv
     ole32
     windowscodecs

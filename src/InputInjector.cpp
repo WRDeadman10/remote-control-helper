@@ -1,5 +1,6 @@
 #include "InputInjector.h"
 #include "InputValidator.h"
+#include <cmath>
 #include <iostream>
 
 namespace RemoteControl {
@@ -17,6 +18,7 @@ InputInjector::~InputInjector() {
 }
 
 void InputInjector::SetTargetDisplayBounds(int left, int top, int width, int height) {
+    std::lock_guard<std::mutex> lock(m_boundsMutex);
     if (width > 0 && height > 0) {
         m_hasCustomBounds = true;
         m_targetLeft = left;
@@ -46,26 +48,36 @@ bool InputInjector::SendMouseInput(DWORD flags, LONG dx, LONG dy, DWORD mouseDat
     return sent == 1;
 }
 
-bool InputInjector::SendKeyboardInput(WORD vk, bool isExtended, bool isKeyUp) {
-    if (m_safetyManager.IsEmergencyStopped()) {
+bool InputInjector::SendKey(const std::string& domCode, bool isKeyUp) {
+    if (domCode == "Pause") {
+        return true; // the emergency stop belongs to the person at this PC; a remote viewer must not trigger it
+    }
+    const KeyMapping mapping = KeycodeMapper::MapDomCodeToVirtualKey(domCode);
+    if (!mapping.isValid || m_safetyManager.IsEmergencyStopped()) {
         return false;
+    }
+
+    WORD vk = mapping.virtualKey;
+    WORD scanCode = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
+    DWORD baseFlags = mapping.isExtended ? KEYEVENTF_EXTENDEDKEY : 0;
+    const WORD layoutScanCode = MapDomCodeToLayoutScanCode(domCode);
+    if (layoutScanCode != 0) {
+        scanCode = layoutScanCode;
+        baseFlags = KEYEVENTF_SCANCODE;
+    }
+    if (isKeyUp) {
+        m_safetyManager.RegisterKeyUp(vk);
+    } else {
+        m_safetyManager.RegisterKeyDown(vk, scanCode, baseFlags);
     }
 
     INPUT input = {};
     input.type = INPUT_KEYBOARD;
     input.ki.wVk = vk;
-    input.ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
+    input.ki.wScan = scanCode;
     input.ki.time = 0;
     input.ki.dwExtraInfo = 0;
-
-    DWORD flags = 0;
-    if (isExtended) {
-        flags |= KEYEVENTF_EXTENDEDKEY;
-    }
-    if (isKeyUp) {
-        flags |= KEYEVENTF_KEYUP;
-    }
-    input.ki.dwFlags = flags;
+    input.ki.dwFlags = baseFlags | (isKeyUp ? KEYEVENTF_KEYUP : 0);
 
     UINT sent = SendInput(1, &input, sizeof(INPUT));
     return sent == 1;
@@ -90,20 +102,22 @@ bool InputInjector::InjectMouseMove(float normX, float normY) {
     int pixelX = 0;
     int pixelY = 0;
 
+    std::unique_lock<std::mutex> boundsLock(m_boundsMutex);
     if (m_hasCustomBounds && m_targetWidth > 0 && m_targetHeight > 0) {
-        pixelX = m_targetLeft + static_cast<int>(normX * static_cast<float>(m_targetWidth));
-        pixelY = m_targetTop + static_cast<int>(normY * static_cast<float>(m_targetHeight));
+        pixelX = m_targetLeft + static_cast<int>(normX * static_cast<float>(m_targetWidth - 1) + 0.5f);
+        pixelY = m_targetTop + static_cast<int>(normY * static_cast<float>(m_targetHeight - 1) + 0.5f);
     } else {
         // Default to primary display
         int primaryWidth = GetSystemMetrics(SM_CXSCREEN);
         int primaryHeight = GetSystemMetrics(SM_CYSCREEN);
-        pixelX = static_cast<int>(normX * static_cast<float>(primaryWidth));
-        pixelY = static_cast<int>(normY * static_cast<float>(primaryHeight));
+        pixelX = static_cast<int>(normX * static_cast<float>(primaryWidth - 1) + 0.5f);
+        pixelY = static_cast<int>(normY * static_cast<float>(primaryHeight - 1) + 0.5f);
     }
+    boundsLock.unlock();
 
     // Convert pixel coordinates to normalized virtual screen coordinates (0 to 65535)
-    LONG normDx = static_cast<LONG>(((static_cast<float>(pixelX - vLeft) * 65535.0f) / static_cast<float>(vWidth)));
-    LONG normDy = static_cast<LONG>(((static_cast<float>(pixelY - vTop) * 65535.0f) / static_cast<float>(vHeight)));
+    LONG normDx = std::lround(static_cast<double>(pixelX - vLeft) * 65535.0 / std::max(1, vWidth - 1));
+    LONG normDy = std::lround(static_cast<double>(pixelY - vTop) * 65535.0 / std::max(1, vHeight - 1));
 
     DWORD flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
     return SendMouseInput(flags, normDx, normDy, 0);
@@ -119,6 +133,7 @@ bool InputInjector::InjectMouseMoveRelative(int dx, int dy) {
 
 bool InputInjector::InjectMouseButton(const std::string& button, bool isDown) {
     DWORD flags = 0;
+    DWORD mouseData = 0;
     int buttonCode = 0;
 
     if (button == "left") {
@@ -130,6 +145,10 @@ bool InputInjector::InjectMouseButton(const std::string& button, bool isDown) {
     } else if (button == "middle") {
         buttonCode = 3;
         flags = isDown ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
+    } else if (button == "mouse4" || button == "mouse5") {
+        buttonCode = button == "mouse4" ? 4 : 5;
+        flags = isDown ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP;
+        mouseData = button == "mouse4" ? XBUTTON1 : XBUTTON2;
     } else {
         return false;
     }
@@ -140,7 +159,7 @@ bool InputInjector::InjectMouseButton(const std::string& button, bool isDown) {
         m_safetyManager.RegisterMouseUp(buttonCode);
     }
 
-    return SendMouseInput(flags, 0, 0, 0);
+    return SendMouseInput(flags, 0, 0, mouseData);
 }
 
 bool InputInjector::InjectMouseClick(const std::string& button) {
@@ -155,7 +174,7 @@ bool InputInjector::InjectMouseClick(const std::string& button) {
 bool InputInjector::InjectMouseWheel(int deltaY, int deltaX) {
     bool ok = true;
     if (deltaY != 0) {
-        int clampedY = InputValidator::ClampWheelDelta(deltaY);
+        int clampedY = InputValidator::DomWheelToWindows(deltaY);
         bool yRes = SendMouseInput(MOUSEEVENTF_WHEEL, 0, 0, static_cast<DWORD>(clampedY));
         ok = ok && yRes;
     }
@@ -168,23 +187,11 @@ bool InputInjector::InjectMouseWheel(int deltaY, int deltaX) {
 }
 
 bool InputInjector::InjectKeyDown(const std::string& domCode) {
-    KeyMapping mapping = KeycodeMapper::MapDomCodeToVirtualKey(domCode);
-    if (!mapping.isValid) {
-        return false;
-    }
-
-    m_safetyManager.RegisterKeyDown(mapping.virtualKey);
-    return SendKeyboardInput(mapping.virtualKey, mapping.isExtended, false);
+    return SendKey(domCode, false);
 }
 
 bool InputInjector::InjectKeyUp(const std::string& domCode) {
-    KeyMapping mapping = KeycodeMapper::MapDomCodeToVirtualKey(domCode);
-    if (!mapping.isValid) {
-        return false;
-    }
-
-    m_safetyManager.RegisterKeyUp(mapping.virtualKey);
-    return SendKeyboardInput(mapping.virtualKey, mapping.isExtended, true);
+    return SendKey(domCode, true);
 }
 
 bool InputInjector::InjectKeyTap(const std::string& domCode) {

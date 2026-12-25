@@ -26,6 +26,10 @@ public:
     ID3D11DeviceContext* GetContext() const { return m_context.Get(); }
     uint32_t GetWidth() const { return m_width; }
     uint32_t GetHeight() const { return m_height; }
+    // Where the captured monitor sits on the desktop, in physical pixels.
+    RECT GetDesktopBounds() const { return m_desktopBounds; }
+    // A monitor turned to portrait is still delivered in its landscape orientation; the frame has to be turned by this much.
+    DXGI_MODE_ROTATION GetRotation() const { return m_rotation; }
 
     static bool SwitchToActiveInputDesktop();
 
@@ -44,6 +48,8 @@ private:
     uint32_t m_width;
     uint32_t m_height;
     uint32_t m_outputIndex;
+    RECT m_desktopBounds = {};
+    DXGI_MODE_ROTATION m_rotation = DXGI_MODE_ROTATION_IDENTITY;
     HRESULT m_lastInitFailure = S_OK;
     HRESULT m_lastLoggedFailure = S_OK;
 };
