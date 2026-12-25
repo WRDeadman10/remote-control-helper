@@ -27,6 +27,13 @@ Allow-list sources: `%LOCALAPPDATA%\LanCamera\allowed-origins.txt` (written when
 (managed installs), `--allow-origin <origin>` (repeatable) and `LANCAM_ALLOWED_ORIGINS=a;b`. One origin per line, e.g. `https://lan-camera.duckdns.org`.
 Limits: 16 KB headers, 64 KB bodies, 1 MB WebSocket messages, 64 connections, 15 s to send a request.
 
+## PCs without a monitor
+
+After "Disconnect RDP (Keep Screen)" the desktop moves to the PC's own screen. Without any screen there is nothing to stream, so
+the installer offers a virtual display (the bundled MttVDD driver). The box is ticked when no monitor is found; for a silent
+install use `/TASKS="virtualdisplay"`. `--install-display` and `--remove-display` do the same by hand (as administrator).
+Uninstalling removes the display only when this program created it.
+
 ## Building
 
 Requires CMake 3.15+ and Visual Studio 2019/2022 (MSVC).

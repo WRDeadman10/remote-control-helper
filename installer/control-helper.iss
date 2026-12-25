@@ -43,6 +43,9 @@ Root: HKCU; Subkey: "Software\Classes\lancam-control\shell\open\command"; ValueT
 ; Servers the user approved for background streaming (written by the service, see ServiceHost::IsServerApproved)
 Root: HKLM; Subkey: "Software\LanCameraRemoteControl"; Flags: uninsdeletekey dontcreatekey
 
+[Tasks]
+Name: "virtualdisplay"; Description: "Add a virtual display. Only for a PC without a monitor: it keeps the screen available for streaming after RDP is released. On other PCs it appears as an extra, invisible screen."; Flags: unchecked
+
 [Files]
 Source: "{#BuildDir}\remote-control-helper.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "vdd\*"; DestDir: "{app}\vdd"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -51,24 +54,57 @@ Source: "vdd\*"; DestDir: "{app}\vdd"; Flags: ignoreversion recursesubdirs creat
 Name: "{autoprograms}\LAN Camera Remote Control Helper"; Filename: "{app}\remote-control-helper.exe"
 
 [Run]
-Filename: "{sys}\pnputil.exe"; Parameters: "/add-driver ""{app}\vdd\MttVDD.inf"" /install"; Flags: runhidden waituntilterminated; StatusMsg: "Installing Virtual Display Driver..."
 Filename: "{app}\remote-control-helper.exe"; Parameters: "--register"; Flags: runhidden waituntilterminated
 Filename: "{app}\remote-control-helper.exe"; Parameters: "--install-service"; Flags: runhidden waituntilterminated; StatusMsg: "Installing LAN Camera Remote Service..."
 
 [UninstallRun]
 Filename: "{app}\remote-control-helper.exe"; Parameters: "--uninstall-service"; Flags: runhidden waituntilterminated; RunOnceId: "UninstallLanCamRemoteService"
+Filename: "{app}\remote-control-helper.exe"; Parameters: "--remove-display"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveLanCamVirtualDisplay"
 
 [Code]
 function InitializeSetup(): Boolean;
 begin
   if not IsAdmin then
   begin
-    MsgBox('Administrator privileges (UAC) are required to install the Virtual Display Driver and LAN Camera Windows Service. Please grant the UAC prompt to continue.', mbError, MB_OK);
+    MsgBox('Administrator privileges (UAC) are required to install the LAN Camera Windows Service. Please grant the UAC prompt to continue.', mbError, MB_OK);
     Result := False;
   end
   else
   begin
     Result := True;
+  end;
+end;
+
+{ RDP shows up as DEFAULT_MONITOR, which says nothing about the PC itself. When Windows does not answer, assume a monitor:
+  nobody should get an extra screen without having asked for it. }
+function HasMonitor(): Boolean;
+var
+  Locator, Service, Items: Variant;
+begin
+  Result := True;
+  try
+    Locator := CreateOleObject('WbemScripting.SWbemLocator');
+    Service := Locator.ConnectServer('.', 'root\cimv2');
+    Items := Service.ExecQuery('SELECT DeviceID FROM Win32_PnPEntity WHERE PNPClass = ''Monitor'' AND Present = TRUE AND NOT DeviceID LIKE ''DISPLAY\\DEFAULT_MONITOR%''');
+    Result := Items.Count > 0;
+  except
+  end;
+end;
+
+procedure InitializeWizard();
+begin
+  if not HasMonitor() then
+    WizardSelectTasks('virtualdisplay');
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ResultCode: Integer;
+begin
+  if (CurStep = ssPostInstall) and WizardIsTaskSelected('virtualdisplay') then
+  begin
+    if not Exec(ExpandConstant('{app}\remote-control-helper.exe'), '--install-display', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+      SuppressibleMsgBox('The virtual display could not be added. Everything else is installed. Without a monitor or a display plug the background stream stays black after RDP is released.', mbError, MB_OK, IDOK);
   end;
 end;
 

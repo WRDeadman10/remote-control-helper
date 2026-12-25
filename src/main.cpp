@@ -13,6 +13,7 @@
 #include "WindowsClipboardBackend.h"
 #include "ScreenCapturer.h"
 #include "DataPaths.h"
+#include "VirtualDisplay.h"
 
 static std::atomic<bool> g_keepRunning(true);
 static RemoteControl::SafetyManager* g_safetyManagerPtr = nullptr;
@@ -159,6 +160,17 @@ int main(int argc, char* argv[]) {
         } else if (arg == "--uninstall-service") {
             CloseHandle(hMutex);
             return RemoteControl::ServiceHost::UninstallService() ? 0 : 1;
+        } else if (arg == "--install-display" || arg == "--remove-display") {
+            wchar_t exePath[MAX_PATH] = {0};
+            GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+            const std::wstring exe(exePath);
+            const std::wstring infPath = exe.substr(0, exe.find_last_of(L"\\")) + L"\\vdd\\MttVDD.inf";
+            std::string msg;
+            const bool ok = arg == "--install-display" ? RemoteControl::VirtualDisplay::Install(infPath, msg)
+                                                       : RemoteControl::VirtualDisplay::Remove(msg);
+            std::cout << "[MAIN] " << msg << std::endl;
+            CloseHandle(hMutex);
+            return ok ? 0 : 1;
         } else if (arg == "--rdp-to-console") {
             std::string msg;
             bool ok = RemoteControl::ServiceHost::DisconnectRdpToConsole(msg);

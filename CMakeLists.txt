@@ -63,6 +63,7 @@ set(SOURCES
     src/ClipboardSync.cpp
     src/ClipboardImage.cpp
     src/WindowsClipboardBackend.cpp
+    src/VirtualDisplay.cpp
 )
 
 set(HEADERS
@@ -82,6 +83,7 @@ set(HEADERS
     include/ClipboardSync.h
     include/ClipboardImage.h
     include/WindowsClipboardBackend.h
+    include/VirtualDisplay.h
 )
 
 add_executable(remote-control-helper WIN32 ${SOURCES} ${HEADERS})
@@ -113,6 +115,8 @@ target_link_libraries(remote-control-helper PRIVATE
     mf
     wtsapi32
     iphlpapi
+    setupapi
+    newdev
     userenv
     ole32
     windowscodecs
