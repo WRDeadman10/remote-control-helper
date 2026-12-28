@@ -1,6 +1,7 @@
 #pragma once
 
 #include <windows.h>
+#include <atomic>
 #include <mutex>
 #include <string>
 #include "SafetyManager.h"
@@ -27,9 +28,13 @@ public:
     bool InjectKeyTap(const std::string& domCode);
     bool InjectText(const std::wstring& text);
 
+    // GetTickCount64() of the last input that was sent for a remote controller, 0 if there was none.
+    ULONGLONG GetLastInputMs() const { return m_lastInputMs.load(); }
+
 private:
     SafetyManager& m_safetyManager;
     std::mutex m_boundsMutex;
+    std::atomic<ULONGLONG> m_lastInputMs{0};
     bool m_hasCustomBounds;
     int m_targetLeft;
     int m_targetTop;

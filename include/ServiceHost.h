@@ -29,6 +29,9 @@ public:
 
     static bool IsServiceRunning();
 
+    // Called by the unprivileged helper when it starts: the service looks for a new release (at most every 10 minutes).
+    static void RequestUpdateCheck();
+
     // May the SYSTEM worker stream this PC to, and accept input from, that server? The saved stream can be written by any
     // program of the user, and the worker can confirm administrator prompts, so the person at the PC decides once per
     // server. The dialog belongs to SYSTEM, which ordinary programs cannot click, and the answer is stored where they
@@ -44,6 +47,7 @@ private:
     static void KeepStreamedScreenOn(DWORD workerSessionId);
     static bool MoveSessionToConsole(DWORD sessionId, std::string& outMessage);
     static void PrepareDataDirectory();
+    static void UpdateLoop();
     static bool LaunchHelperForUser(DWORD sessionId, const std::wstring& exePath);
     static HANDLE LaunchWorkerInConsoleSession(DWORD sessionId, const std::wstring& exePath);
     static std::wstring GetExecutablePath();
@@ -51,6 +55,7 @@ private:
     static SERVICE_STATUS s_serviceStatus;
     static SERVICE_STATUS_HANDLE s_statusHandle;
     static HANDLE s_stopEvent;
+    static HANDLE s_updateEvent;
     static std::atomic<bool> s_running;
 };
 

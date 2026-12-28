@@ -37,6 +37,7 @@ bool InputInjector::SendMouseInput(DWORD flags, LONG dx, LONG dy, DWORD mouseDat
 
     INPUT input = {};
     input.type = INPUT_MOUSE;
+    m_lastInputMs.store(GetTickCount64());
     input.mi.dx = dx;
     input.mi.dy = dy;
     input.mi.mouseData = mouseData;
@@ -73,6 +74,7 @@ bool InputInjector::SendKey(const std::string& domCode, bool isKeyUp) {
 
     INPUT input = {};
     input.type = INPUT_KEYBOARD;
+    m_lastInputMs.store(GetTickCount64());
     input.ki.wVk = vk;
     input.ki.wScan = scanCode;
     input.ki.time = 0;
@@ -211,6 +213,7 @@ bool InputInjector::InjectText(const std::wstring& text) {
         return true;
     }
 
+    m_lastInputMs.store(GetTickCount64());
     bool allOk = true;
     for (wchar_t ch : text) {
         INPUT inputs[2] = {};

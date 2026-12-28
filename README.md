@@ -45,6 +45,18 @@ cmake --build build --config Release
 
 The resulting executable is generated at `build/Release/remote-control-helper.exe`.
 
+For a release, `build.bat` also builds the installer. The version comes from `LANCAM_VERSION` or the parent repository's
+`package.json`, and must be the tag of the GitHub release. A build without a version (0.0.0) never updates itself.
+
+## Automatic updates
+
+The Windows service installs new releases of this repository by itself when nobody watches or controls the PC. It accepts
+an installer only when the product name matches and the version inside is newer, and, when the installed program is
+signed, only from the same publisher. Whoever can publish releases here can therefore run code on these PCs.
+
+- Log: `update\update.log` in the program folder.
+- Switch off: `AutoUpdate` = 0 (DWORD) in `HKLM\SOFTWARE\LanCameraRemoteControl`.
+
 ## Running
 
 ```cmd

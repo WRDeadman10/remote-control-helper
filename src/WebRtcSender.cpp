@@ -412,6 +412,11 @@ void WebRtcSender::SyncWithPersistedConfig() {
     Start(persisted);
 }
 
+bool WebRtcSender::HasPeers() const {
+    std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(m_peersMutex));
+    return !m_peers.empty();
+}
+
 std::string WebRtcSender::GetStatusJson() const {
     NativeStreamConfig cfg = GetConfig();
     if (!m_running.load()) {

@@ -1,6 +1,9 @@
 #include "ServiceHost.h"
 #include "DataPaths.h"
 #include "HostStreamConfig.h"
+#include "HelperVersion.h"
+#include "InUseMarker.h"
+#include "ReleaseUpdater.h"
 #include <wtsapi32.h>
 #include <userenv.h>
 #include <aclapi.h>
@@ -15,7 +18,11 @@ namespace RemoteControl {
 SERVICE_STATUS ServiceHost::s_serviceStatus = {};
 SERVICE_STATUS_HANDLE ServiceHost::s_statusHandle = nullptr;
 HANDLE ServiceHost::s_stopEvent = nullptr;
+HANDLE ServiceHost::s_updateEvent = nullptr;
 std::atomic<bool> ServiceHost::s_running(false);
+
+// Codes 128 to 255 are free for the service itself; Windows lets signed-in users send them.
+static constexpr DWORD ControlCheckForUpdate = 128;
 
 std::wstring ServiceHost::GetExecutablePath() {
     wchar_t path[MAX_PATH] = {0};
@@ -164,8 +171,10 @@ VOID WINAPI ServiceHost::ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
         return;
     }
 
+    s_updateEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     s_running.store(true);
     ReportServiceStatus(SERVICE_RUNNING, NO_ERROR, 0);
+    std::thread(UpdateLoop).detach(); // a download must not delay the end of the service; the thread ends with the process
 
     ServiceWorkerLoop();
 
@@ -182,6 +191,11 @@ VOID WINAPI ServiceHost::ServiceCtrlHandler(DWORD ctrlCode) {
             s_running.store(false);
             if (s_stopEvent) {
                 SetEvent(s_stopEvent);
+            }
+            break;
+        case ControlCheckForUpdate:
+            if (s_updateEvent) {
+                SetEvent(s_updateEvent);
             }
             break;
         default:
@@ -497,6 +511,69 @@ bool ServiceHost::IsServiceRunning() {
     }
     CloseServiceHandle(hSCM);
     return running;
+}
+
+void ServiceHost::RequestUpdateCheck() {
+    SC_HANDLE hSCM = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!hSCM) {
+        return;
+    }
+    SC_HANDLE hService = OpenServiceW(hSCM, ServiceName, SERVICE_USER_DEFINED_CONTROL);
+    if (hService) {
+        SERVICE_STATUS status = {};
+        ControlService(hService, ControlCheckForUpdate, &status);
+        CloseServiceHandle(hService);
+    }
+    CloseServiceHandle(hSCM);
+}
+
+static ReleaseUpdate::Source GetUpdateSource(const std::wstring& exePath) {
+    const std::string version = HELPER_VERSION;
+    ReleaseUpdate::Source source;
+    source.repository = L"WRDeadman10/remote-control-helper";
+    source.assetName = L"control-helper-setup.exe";
+    source.productName = L"LAN Camera Remote Desktop Control Helper";
+    source.currentVersion = std::wstring(version.begin(), version.end());
+    source.registryKey = L"SOFTWARE\\LanCameraRemoteControl";
+    source.workDirectory = exePath.substr(0, exePath.find_last_of(L"\\")) + L"\\update"; // in Program Files
+    source.installerArguments = L"/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /AUTOUPDATE=1";
+    return source;
+}
+
+// Looks for a new release soon after the start, when a helper starts, and every few hours on a PC that is never switched off.
+void ServiceHost::UpdateLoop() {
+    static constexpr ULONGLONG FirstCheckDelayMs = 60ULL * 1000ULL; // the network may not be ready yet
+    static constexpr ULONGLONG CheckIntervalMs = 6ULL * 60ULL * 60ULL * 1000ULL;
+    static constexpr ULONGLONG RetryDelayMs = 15ULL * 60ULL * 1000ULL;
+    static constexpr ULONGLONG MinIntervalMs = 10ULL * 60ULL * 1000ULL;
+
+    const ReleaseUpdate::Source source = GetUpdateSource(GetExecutablePath());
+    DeleteFileW(ReleaseUpdate::GetInstallerPath(source).c_str()); // left by the update that installed this version
+    ULONGLONG lastCheckMs = 0;
+    ULONGLONG nextCheckMs = GetTickCount64() + FirstCheckDelayMs;
+
+    while (s_running.load()) {
+        const bool wasAsked = s_updateEvent && WaitForSingleObject(s_updateEvent, 1000) == WAIT_OBJECT_0;
+        if (!s_updateEvent) {
+            Sleep(1000);
+        }
+        const ULONGLONG nowMs = GetTickCount64();
+        if (wasAsked && lastCheckMs != 0 && nowMs - lastCheckMs >= MinIntervalMs) {
+            nextCheckMs = nowMs;
+        }
+        if (nowMs < nextCheckMs) {
+            continue;
+        }
+        const ReleaseUpdate::Result result = ReleaseUpdate::Run(source, []() {
+            while (s_running.load() && InUseMarker::IsSet()) {
+                Sleep(1000);
+            }
+            return s_running.load();
+        });
+        ReleaseUpdate::WriteLog(source, ReleaseUpdate::Describe(result));
+        lastCheckMs = GetTickCount64();
+        nextCheckMs = lastCheckMs + (result == ReleaseUpdate::Result::Unreachable ? RetryDelayMs : CheckIntervalMs);
+    }
 }
 
 void ServiceHost::ServiceWorkerLoop() {

@@ -52,6 +52,7 @@ public:
 
     NativeStreamConfig GetConfig() const;
     std::string GetStatusJson() const;
+    bool HasPeers() const;
 
     // Load/save persisted config in %ProgramData%\LanCamera\host-stream.json
     static bool LoadPersistedConfig(NativeStreamConfig& outConfig);

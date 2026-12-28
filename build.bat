@@ -8,8 +8,18 @@ echo ===================================================
 set HELPER_ROOT=%~dp0
 set BUILD_DIR=%HELPER_ROOT%build
 
-if not exist "%BUILD_DIR%" (
-    cmake -B "%BUILD_DIR%" -G "Visual Studio 17 2022" -A x64
+:: The version goes into the exe, the installer and the tag of the release. All three have to be the same.
+set APP_VERSION=0.0.0
+if exist "%HELPER_ROOT%..\package.json" (
+    for /f "usebackq delims=" %%V in (`powershell -NoProfile -Command "(Get-Content -Raw '%HELPER_ROOT%..\package.json' | ConvertFrom-Json).version"`) do set APP_VERSION=%%V
+)
+if defined LANCAM_VERSION set APP_VERSION=%LANCAM_VERSION%
+echo Version: %APP_VERSION%
+
+cmake -S "%HELPER_ROOT%." -B "%BUILD_DIR%" -G "Visual Studio 17 2022" -A x64 -DHELPER_VERSION=%APP_VERSION%
+if %ERRORLEVEL% neq 0 (
+    echo Error configuring the build!
+    exit /b %ERRORLEVEL%
 )
 
 echo Compiling remote-control-helper.exe (Release)...
@@ -29,12 +39,6 @@ if not defined ISCC (
     echo [WARN] Inno Setup 6 was not found. Skipping installer generation.
     exit /b 0
 )
-
-set APP_VERSION=1.0.0
-if exist "%HELPER_ROOT%..\package.json" (
-    for /f "usebackq delims=" %%V in (`powershell -NoProfile -Command "(Get-Content -Raw '%HELPER_ROOT%..\package.json' | ConvertFrom-Json).version"`) do set APP_VERSION=%%V
-)
-if defined LANCAM_VERSION set APP_VERSION=%LANCAM_VERSION%
 
 set OUT_DIR=%BUILD_DIR%\installer
 if exist "%HELPER_ROOT%..\package.json" set OUT_DIR=%HELPER_ROOT%..\dist

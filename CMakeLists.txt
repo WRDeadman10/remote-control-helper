@@ -1,5 +1,14 @@
 cmake_minimum_required(VERSION 3.15)
-project(RemoteControlHelper VERSION 1.0.0 LANGUAGES CXX)
+project(RemoteControlHelper LANGUAGES CXX RC)
+
+# The version of the release this build is for, for example -DHELPER_VERSION=1.0.50. It has to be the version of the
+# installer and the tag of the release: the updater of an installed helper compares them.
+set(HELPER_VERSION "0.0.0" CACHE STRING "Version of the helper; 0.0.0 never updates itself")
+if(NOT HELPER_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
+    message(FATAL_ERROR "HELPER_VERSION must look like 1.0.50, not '${HELPER_VERSION}'")
+endif()
+string(REPLACE "." "," HELPER_VERSION_COMMAS "${HELPER_VERSION}")
+configure_file(src/version.rc.in "${CMAKE_CURRENT_BINARY_DIR}/version.rc" @ONLY)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -64,6 +73,7 @@ set(SOURCES
     src/ClipboardImage.cpp
     src/WindowsClipboardBackend.cpp
     src/VirtualDisplay.cpp
+    "${CMAKE_CURRENT_BINARY_DIR}/version.rc"
 )
 
 set(HEADERS
@@ -84,6 +94,9 @@ set(HEADERS
     include/ClipboardImage.h
     include/WindowsClipboardBackend.h
     include/VirtualDisplay.h
+    include/HelperVersion.h
+    include/InUseMarker.h
+    include/ReleaseUpdater.h
 )
 
 add_executable(remote-control-helper WIN32 ${SOURCES} ${HEADERS})
@@ -94,6 +107,8 @@ if(MSVC)
         LINK_FLAGS "/ENTRY:mainCRTStartup"
     )
 endif()
+
+target_compile_definitions(remote-control-helper PRIVATE HELPER_VERSION="${HELPER_VERSION}")
 
 target_link_directories(remote-control-helper PRIVATE
     "${CMAKE_BINARY_DIR}/_deps/mbedtls-build/library/$<CONFIG>"
@@ -136,6 +151,7 @@ add_executable(helper-tests
 
 target_link_libraries(helper-tests PRIVATE
     user32
+    advapi32
     ole32
     windowscodecs
 )

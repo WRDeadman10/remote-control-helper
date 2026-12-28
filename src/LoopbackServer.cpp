@@ -4,6 +4,7 @@
 #include "ClipboardSync.h"
 #include "DataPaths.h"
 #include "JsonLite.h"
+#include "HelperVersion.h"
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
 #include <shlobj.h>
@@ -801,6 +802,7 @@ bool LoopbackServer::HandleHttpRequest(SOCKET clientSocket, const std::string& r
                            ",\"heldKeys\":" + std::to_string(m_safetyManager.GetHeldKeyCount()) +
                            ",\"emergencyStop\":" + (m_safetyManager.IsEmergencyStopped() ? "true" : "false");
         if (mayUse) {
+            body += std::string(",\"version\":\"") + HELPER_VERSION + "\"";
             body += ",\"nativeStream\":" + (m_webrtcSender ? m_webrtcSender->GetStatusJson() : std::string("null"));
         }
         body += "}\n";

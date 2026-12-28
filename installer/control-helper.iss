@@ -2,7 +2,7 @@
 ; Output: control-helper-setup.exe (standalone native helper installer)
 
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "0.0.0"
 #endif
 #ifndef BuildDir
   #define BuildDir "..\build\Release"
@@ -17,6 +17,9 @@ AppName=LAN Camera Remote Desktop Control Helper
 AppVersion={#AppVersion}
 AppVerName=LAN Camera Remote Desktop Control Helper {#AppVersion}
 AppPublisher=LAN Camera Streaming
+; The updater of an installed helper reads these two fields, see include/ReleaseUpdater.h
+VersionInfoVersion={#AppVersion}
+VersionInfoProductName=LAN Camera Remote Desktop Control Helper
 DefaultDirName={autopf}\LanCameraRemoteControl
 DisableDirPage=yes
 DisableProgramGroupPage=yes
@@ -57,11 +60,20 @@ Name: "{autoprograms}\LAN Camera Remote Control Helper"; Filename: "{app}\remote
 Filename: "{app}\remote-control-helper.exe"; Parameters: "--register"; Flags: runhidden waituntilterminated
 Filename: "{app}\remote-control-helper.exe"; Parameters: "--install-service"; Flags: runhidden waituntilterminated; StatusMsg: "Installing LAN Camera Remote Service..."
 
+[UninstallDelete]
+Type: filesandordirs; Name: "{app}\update"
+
 [UninstallRun]
 Filename: "{app}\remote-control-helper.exe"; Parameters: "--uninstall-service"; Flags: runhidden waituntilterminated; RunOnceId: "UninstallLanCamRemoteService"
 Filename: "{app}\remote-control-helper.exe"; Parameters: "--remove-display"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveLanCamVirtualDisplay"
 
 [Code]
+{ Started by the service of the installed version (ServiceHost::UpdateLoop): nobody sees or answers anything. }
+function IsAutoUpdate(): Boolean;
+begin
+  Result := ExpandConstant('{param:AUTOUPDATE|0}') = '1';
+end;
+
 function InitializeSetup(): Boolean;
 begin
   if not IsAdmin then
@@ -93,7 +105,7 @@ end;
 
 procedure InitializeWizard();
 begin
-  if not HasMonitor() then
+  if (not IsAutoUpdate()) and (not HasMonitor()) then
     WizardSelectTasks('virtualdisplay');
 end;
 
@@ -101,7 +113,7 @@ procedure CurStepChanged(CurStep: TSetupStep);
 var
   ResultCode: Integer;
 begin
-  if (CurStep = ssPostInstall) and WizardIsTaskSelected('virtualdisplay') then
+  if (CurStep = ssPostInstall) and (not IsAutoUpdate()) and WizardIsTaskSelected('virtualdisplay') then
   begin
     if not Exec(ExpandConstant('{app}\remote-control-helper.exe'), '--install-display', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
       SuppressibleMsgBox('The virtual display could not be added. Everything else is installed. Without a monitor or a display plug the background stream stays black after RDP is released.', mbError, MB_OK, IDOK);
@@ -112,9 +124,18 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
 begin
-  Exec(ExpandConstant('{sys}\sc.exe'), 'stop LanCamRemoteService', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(300);
+  { net.exe waits until the service has stopped. Killing it instead makes Windows start the old version again. }
+  Exec(ExpandConstant('{sys}\net.exe'), 'stop LanCamRemoteService', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM remote-control-helper.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(400);
   Result := '';
+end;
+
+{ An update that fails must not leave the PC without remote control. Does nothing when the service runs already. }
+procedure DeinitializeSetup();
+var
+  ResultCode: Integer;
+begin
+  if IsAutoUpdate() then
+    Exec(ExpandConstant('{sys}\sc.exe'), 'start LanCamRemoteService', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;

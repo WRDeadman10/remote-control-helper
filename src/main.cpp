@@ -14,6 +14,7 @@
 #include "ScreenCapturer.h"
 #include "DataPaths.h"
 #include "VirtualDisplay.h"
+#include "InUseMarker.h"
 
 static std::atomic<bool> g_keepRunning(true);
 static RemoteControl::SafetyManager* g_safetyManagerPtr = nullptr;
@@ -299,6 +300,11 @@ int main(int argc, char* argv[]) {
     // Background loop monitoring emergency stop hotkeys and keeping the native screen sender in step with
     // %ProgramData%\\LanCamera\\host-stream.json (autoStart is written by /screen/prepare before the RDP session moves).
     int syncCountdown = 0;
+    constexpr ULONGLONG InputCountsAsUseMs = 10ULL * 60ULL * 1000ULL;
+    RemoteControl::InUseMarker inUseMarker;
+    if (!isWorker && !RemoteControl::IsDataDirectoryOverridden()) {
+        RemoteControl::ServiceHost::RequestUpdateCheck();
+    }
     while (g_keepRunning.load()) {
         Sleep(50);
 
@@ -309,6 +315,10 @@ int main(int argc, char* argv[]) {
                 webrtcSender.SetDelegateToService(RemoteControl::ServiceHost::IsServiceRunning());
             }
             webrtcSender.SyncWithPersistedConfig();
+            if (!RemoteControl::IsDataDirectoryOverridden()) {
+                const ULONGLONG lastInputMs = injector.GetLastInputMs();
+                inUseMarker.Set(webrtcSender.HasPeers() || (lastInputMs != 0 && GetTickCount64() - lastInputMs < InputCountsAsUseMs));
+            }
         }
         if (askAgainEvent && WaitForSingleObject(askAgainEvent, 0) == WAIT_OBJECT_0) {
             server.ForgetRefusals();

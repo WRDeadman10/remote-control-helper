@@ -7,6 +7,8 @@
 #include "HostStreamConfig.h"
 #include "JsonLite.h"
 #include "HttpGuard.h"
+#include "InUseMarker.h"
+#include "ReleaseUpdater.h"
 #include <cstdlib>
 
 // assert() is compiled out in Release builds, so the host-stream tests use an always-on check.
@@ -234,6 +236,44 @@ int main() {
         Check(!IsValidServerUrl("ftp://x") && !IsValidServerUrl("javascript:alert(1)") && !IsValidServerUrl("") && !IsValidServerUrl("http://"), "bad server URLs are refused (they would crash the WebSocket client)");
     }
     std::cout << "  \xE2\x9C\x94 HTTP guard (Host, Origin, server URL) passed." << std::endl;
+
+    {
+        using namespace ReleaseUpdate;
+
+        Check(ParseVersion(L"1.0.48").isValid && ParseVersion(L"v1.0.48").isValid, "versions with and without v");
+        for (const wchar_t* bad : {L"", L"1.0", L"1.0.48.1", L"1.0.x", L"1..2", L"1.0.48/../../x", L"1.0.48 ", L"-1.0.0", L"1.0.9999999"}) {
+            Check(!ParseVersion(bad).isValid, "a text that is not a version is refused");
+        }
+        Check(IsNewer(ParseVersion(L"1.0.50"), ParseVersion(L"1.0.9")), "parts are compared as numbers");
+        Check(IsNewer(ParseVersion(L"2.0.0"), ParseVersion(L"1.9.9")) && !IsNewer(ParseVersion(L"1.9.9"), ParseVersion(L"2.0.0")), "the first part counts most");
+        Check(!IsNewer(ParseVersion(L"1.0.48"), ParseVersion(L"1.0.48")), "the same version is not newer");
+        Check(!IsNewer(ParseVersion(L"x"), ParseVersion(L"1.0.0")) && !IsNewer(ParseVersion(L"1.0.0"), ParseVersion(L"")), "unknown versions never cause an update");
+
+        const std::wstring prefix = L"https://github.com/owner/name/releases/tag/";
+        Check(TagFromLocation(prefix + L"1.0.50", prefix) == L"1.0.50", "tag of the latest release");
+        Check(TagFromLocation(L"https://evil.example/owner/name/releases/tag/1.0.50", prefix).empty(), "another server is refused");
+        Check(TagFromLocation(L"https://github.com/owner/other/releases/tag/1.0.50", prefix).empty(), "another repository is refused");
+        Check(TagFromLocation(prefix + L"1.0.50/../../evil", prefix).empty(), "a tag that is not a version is refused");
+
+        Source source;
+        source.productName = L"LAN Camera Remote Desktop Control Helper";
+        source.currentVersion = L"1.0.0";
+        wchar_t systemDirectory[MAX_PATH] = {0};
+        GetSystemDirectoryW(systemDirectory, MAX_PATH);
+        Check(!IsAcceptableInstaller(source, std::wstring(systemDirectory) + L"\\notepad.exe", L""), "another program is refused");
+        source.currentVersion = L"0.0.0";
+        Check(Run(source, []() { return true; }) == Result::SwitchedOff, "a build without a version never updates itself");
+
+        // The marker is one object per PC, so an installed helper that is in use would answer for this test.
+        if (!RemoteControl::InUseMarker::IsSet()) {
+            RemoteControl::InUseMarker marker;
+            marker.Set(true);
+            Check(RemoteControl::InUseMarker::IsSet(), "in use");
+            marker.Set(false);
+            Check(!RemoteControl::InUseMarker::IsSet(), "not in use any more");
+        }
+    }
+    std::cout << "  \xE2\x9C\x94 Release updater passed." << std::endl;
 
     std::cout << "[TEST] All native tests passed successfully!" << std::endl;
     return 0;
